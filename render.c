@@ -506,16 +506,42 @@ static struct glyph_entry *glyph_get(struct shell *shell, struct face_entry *fe,
     int32_t dw = (int32_t)gs->bitmap.width;
     int32_t dh = (int32_t)gs->bitmap.rows;
 
-    if (shell->atlas_x + dw + 2 > ATLAS_SIZE) {
-        shell->atlas_x = 0;
-        shell->atlas_y += shell->atlas_row + 2;
-        shell->atlas_row = 0;
-    }
-
-    if (shell->atlas_y + dh + 2 > ATLAS_SIZE) {
-        atlas_reset(shell);
-        return glyph_get(shell, fe, slot, cp);
-    }
+   	if (dw + 2 > ATLAS_SIZE || dh + 2 > ATLAS_SIZE) {
+		struct glyph_entry *g = &shell->glyph_cache[hash];
+		g->used = 1;
+		g->face_slot = slot;
+		g->cp = cp;
+		g->u0 = 0.0f;
+		g->v0 = 0.0f;
+		g->u1 = 0.0f;
+		g->v1 = 0.0f;
+		g->w = 0;
+		g->h = 0;
+		g->bx = 0;
+		g->by = 0;
+		g->adv = (int32_t)(gs->advance.x >> 6);
+		g->color = 0;
+		return g;
+	}
+	if (shell->atlas_x + dw + 2 > ATLAS_SIZE) {
+		shell->atlas_x = 0;
+		shell->atlas_y += shell->atlas_row + 2;
+		shell->atlas_row = 0;
+	}
+	if (shell->atlas_y + dh + 2 > ATLAS_SIZE) {
+		atlas_reset(shell);
+		hash = (cp * 2654435761u + (uint32_t)slot * 40503u) % GLYPH_CACHE;
+		for (int probe = 0; probe < GLYPH_CACHE; probe++) {
+			struct glyph_entry *g = &shell->glyph_cache[hash];
+			if (g->used && g->face_slot == slot && g->cp == cp) {
+				return g;
+			}
+			if (!g->used) {
+				break;
+			}
+			hash = (hash + 1) % GLYPH_CACHE;
+		}
+	}
 
     if (dw > 0 && dh > 0) {
         glBindTexture(GL_TEXTURE_2D, shell->atlas_tex);

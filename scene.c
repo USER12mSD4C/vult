@@ -2280,29 +2280,16 @@ void scene_set_image(struct shell *shell, struct output *output, struct node *no
         return;
     }
 
-    int nt = texture_acquire(shell, path);
-    if (nt < 0) {
-        return;
-    }
-
-    if (node->tex >= 0) {
-        int32_t ow = shell->textures[node->tex].w;
-        int32_t oh = shell->textures[node->tex].h;
-        int32_t nw = shell->textures[nt].w;
-        int32_t nh = shell->textures[nt].h;
-        if ((int64_t)nw * (int64_t)nh <= (int64_t)ow * (int64_t)oh) {
-            texture_release(shell, nt);
-            return;
-        }
-    }
-
-    int old = node->tex;
-    node->tex = nt;
-    copy_str(node->image, path, IMAGE_LEN);
-
-    if (old >= 0 && old != nt) {
-        texture_release(shell, old);
-    }
+   	int nt = texture_acquire(shell, path);
+	if (nt < 0) {
+		return;
+	}
+	int old = node->tex;
+	node->tex = nt;
+	copy_str(node->image, path, IMAGE_LEN);
+	if (old >= 0 && old != nt) {
+		texture_release(shell, old);
+	}
 
     node->fade_anim.cur[ANIM_FADE] = 0.0f;
     node->fade_anim.from[ANIM_FADE] = 0.0f;

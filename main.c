@@ -51,6 +51,9 @@ static void source_spawn(struct shell *shell, struct source *s) {
         return;
     }
 
+   	fcntl(mfd, F_SETFD, fcntl(mfd, F_GETFD, 0) | FD_CLOEXEC);
+	fcntl(sfd, F_SETFD, fcntl(sfd, F_GETFD, 0) | FD_CLOEXEC);
+
     pid_t pid = fork();
 
     if (pid == 0) {
@@ -71,6 +74,16 @@ static void source_spawn(struct shell *shell, struct source *s) {
             dup2(devnull, STDIN_FILENO);
             close(devnull);
         }
+      		long maxfd = sysconf(_SC_OPEN_MAX);
+		if (maxfd < 0) {
+			maxfd = 4096;
+		}
+		if (maxfd > 65536) {
+			maxfd = 65536;
+		}
+		for (int fd = 3; fd < (int)maxfd; fd++) {
+			close(fd);
+		}
         execl("/bin/sh", "sh", "-c", s->cmd, (char *)NULL);
         _exit(127);
     }
@@ -391,115 +404,107 @@ int shell_init(struct shell *shell) {
 }
 
 void shell_run(struct shell *shell) {
-    int wl_fd = wl_display_get_fd(shell->display);
-
-    while (shell->running) {
-        if (shell->reload) {
-            shell->reload = 0;
-            scene_load(shell);
-        }
-
-        while (wl_display_prepare_read(shell->display) != 0) {
-            wl_display_dispatch_pending(shell->display);
-        }
-
-        if (wl_display_flush(shell->display) == -1 && errno != EAGAIN) {
-            wl_display_cancel_read(shell->display);
-            break;
-        }
-
-        struct pollfd pfds[2 + MAX_SOURCES];
-        int nfd = 0;
-
-        pfds[nfd].fd = wl_fd;
-        pfds[nfd].events = POLLIN;
-        pfds[nfd].revents = 0;
-        nfd++;
-
-        pfds[nfd].fd = shell->inotify_fd;
-        pfds[nfd].events = POLLIN;
-        pfds[nfd].revents = 0;
-        nfd++;
-
-        for (int i = 0; i < MAX_SOURCES; i++) {
-            if (shell->sources[i].used && shell->sources[i].fd >= 0) {
-                pfds[nfd].fd = shell->sources[i].fd;
-                pfds[nfd].events = POLLIN;
-                pfds[nfd].revents = 0;
-                nfd++;
-            }
-        }
-
-        int64_t now = now_ms();
-        int timeout = scene_next_timeout(shell, now);
-
-        for (int i = 0; i < MAX_SOURCES; i++) {
-            struct source *s = &shell->sources[i];
-            if (!s->used || s->fd >= 0 || s->deadline == 0) {
-                continue;
-            }
-            int64_t dt = s->deadline - now;
-            if (dt < 0) {
-                dt = 0;
-            }
-            if (timeout < 0 || (int)dt < timeout) {
-                timeout = (int)dt;
-            }
-        }
-
-        int ret = poll(pfds, (nfds_t)nfd, timeout);
-
-        if (ret < 0) {
-            wl_display_cancel_read(shell->display);
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-
-        if (pfds[0].revents & POLLIN) {
-            wl_display_read_events(shell->display);
-        } else {
-            wl_display_cancel_read(shell->display);
-        }
-
-        if (pfds[0].revents & (POLLERR | POLLHUP)) {
-            break;
-        }
-
-        if (pfds[1].revents & POLLIN) {
-            handle_inotify(shell);
-        }
-
-        for (int i = 2; i < nfd; i++) {
-            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
-                sources_event(shell, pfds[i].fd);
-            }
-        }
-
-        wl_display_dispatch_pending(shell->display);
-
-        now = now_ms();
-        sources_tick(shell, now);
-        scene_anim_tick(shell, now);
-
-        while (waitpid(-1, NULL, WNOHANG) > 0) {
-        }
-
-        for (int i = 0; i < shell->output_count; i++) {
-            struct output *o = &shell->outputs[i];
-            if (o->region_dirty) {
-                wl_update_input_region(o);
-            }
-            if (o->reserve_region_dirty) {
-                wl_update_reserve_input_region(o);
-            }
-        }
-
-        for (int i = 0; i < shell->output_count; i++) {
-            render_frame(&shell->outputs[i]);
-        }
-    }
+	int wl_fd = wl_display_get_fd(shell->display);
+	while (shell->running) {
+		if (shell->reload) {
+			shell->reload = 0;
+			scene_load(shell);
+		}
+		while (wl_display_prepare_read(shell->display) != 0) {
+			wl_display_dispatch_pending(shell->display);
+		}
+		int need_flush = 0;
+		if (wl_display_flush(shell->display) == -1) {
+			if (errno != EAGAIN) {
+				wl_display_cancel_read(shell->display);
+				break;
+			}
+			need_flush = 1;
+		}
+		struct pollfd pfds[2 + MAX_SOURCES];
+		int nfd = 0;
+		pfds[nfd].fd = wl_fd;
+		pfds[nfd].events = POLLIN;
+		if (need_flush) {
+			pfds[nfd].events |= POLLOUT;
+		}
+		pfds[nfd].revents = 0;
+		nfd++;
+		pfds[nfd].fd = shell->inotify_fd;
+		pfds[nfd].events = POLLIN;
+		pfds[nfd].revents = 0;
+		nfd++;
+		for (int i = 0; i < MAX_SOURCES; i++) {
+			if (shell->sources[i].used && shell->sources[i].fd >= 0) {
+				pfds[nfd].fd = shell->sources[i].fd;
+				pfds[nfd].events = POLLIN;
+				pfds[nfd].revents = 0;
+				nfd++;
+			}
+		}
+		int64_t now = now_ms();
+		int timeout = scene_next_timeout(shell, now);
+		for (int i = 0; i < MAX_SOURCES; i++) {
+			struct source *s = &shell->sources[i];
+			if (!s->used || s->fd >= 0 || s->deadline == 0) {
+				continue;
+			}
+			int64_t dt = s->deadline - now;
+			if (dt < 0) {
+				dt = 0;
+			}
+			if (timeout < 0 || (int)dt < timeout) {
+				timeout = (int)dt;
+			}
+		}
+		int ret = poll(pfds, (nfds_t)nfd, timeout);
+		if (ret < 0) {
+			wl_display_cancel_read(shell->display);
+			if (errno == EINTR) {
+				continue;
+			}
+			break;
+		}
+		if (pfds[0].revents & POLLIN) {
+			wl_display_read_events(shell->display);
+		} else {
+			wl_display_cancel_read(shell->display);
+		}
+		if (need_flush && (pfds[0].revents & POLLOUT)) {
+			if (wl_display_flush(shell->display) == -1 && errno != EAGAIN) {
+				break;
+			}
+		}
+		if (pfds[0].revents & (POLLERR | POLLHUP)) {
+			break;
+		}
+		if (pfds[1].revents & POLLIN) {
+			handle_inotify(shell);
+		}
+		for (int i = 2; i < nfd; i++) {
+			if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+				sources_event(shell, pfds[i].fd);
+			}
+		}
+		wl_display_dispatch_pending(shell->display);
+		now = now_ms();
+		sources_tick(shell, now);
+		scene_anim_tick(shell, now);
+		while (waitpid(-1, NULL, WNOHANG) > 0) {
+		}
+		for (int i = 0; i < shell->output_count; i++) {
+			struct output *o = &shell->outputs[i];
+			if (o->region_dirty) {
+				wl_update_input_region(o);
+			}
+			if (o->reserve_region_dirty) {
+				wl_update_reserve_input_region(o);
+			}
+		}
+		for (int i = 0; i < shell->output_count; i++) {
+			render_frame(&shell->outputs[i]);
+		}
+	}
 }
 
 void shell_cleanup(struct shell *shell) {
