@@ -1,0 +1,2622 @@
+#include "shell.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/inotify.h>
+#include <libgen.h>
+#include <time.h>
+#include <math.h>
+#include <limits.h>
+
+static int32_t clamp_i32(int64_t v);
+static double clampd(double v, double lo, double hi);
+
+static uint32_t parse_color(const char *s) {
+    size_t len = strlen(s);
+    uint32_t r = 255, g = 255, b = 255, a = 255;
+
+    if (s[0] != '#') {
+        return 0xffffffff;
+    }
+
+    if (len == 7) {
+        sscanf(s + 1, "%2x%2x%2x", &r, &g, &b);
+    } else if (len == 9) {
+        sscanf(s + 1, "%2x%2x%2x%2x", &r, &g, &b, &a);
+    } else {
+        return 0xffffffff;
+    }
+
+    return (r << 24) | (g << 16) | (b << 8) | a;
+}
+
+static int parse_shape(const char *s) {
+    if (!s) {
+        return SHAPE_RECT;
+    }
+
+    if (strcmp(s, "ellipse") == 0) {
+        return SHAPE_ELLIPSE;
+    }
+
+    if (strcmp(s, "triangle") == 0) {
+        return SHAPE_TRIANGLE;
+    }
+
+    if (strcmp(s, "image") == 0) {
+        return SHAPE_IMAGE;
+    }
+
+    if (strcmp(s, "text") == 0) {
+        return SHAPE_TEXT;
+    }
+
+    if (strcmp(s, "progress") == 0) {
+        return SHAPE_PROGRESS;
+    }
+
+    return SHAPE_RECT;
+}
+
+static int parse_val(lua_State *L, int idx, struct val *v) {
+    memset(v, 0, sizeof(*v));
+
+    if (lua_isnumber(L, idx)) {
+        double d = lua_tonumber(L, idx);
+        d = clampd(d, -1000000.0, 1000000.0);
+        v->pct = false;
+        v->i = (int32_t)d;
+        v->off = 0;
+        v->is_auto = false;
+        return 0;
+    }
+
+    if (lua_isstring(L, idx)) {
+        const char *s = lua_tostring(L, idx);
+        const char *pct = strchr(s, '%');
+
+        if (strcmp(s, "auto") == 0) {
+            v->is_auto = true;
+            v->pct = false;
+            v->i = 0;
+            v->off = 0;
+            return 0;
+        }
+
+        if (pct) {
+            char *end = NULL;
+            double d = strtod(s, &end);
+
+            if (end == s) {
+                d = 0.0;
+            }
+
+            v->pct = true;
+            v->f = clampd(d, -1000.0, 1000.0) / 100.0;
+            v->off = clamp_i32(strtol(pct + 1, NULL, 10));
+            v->i = 0;
+            v->is_auto = false;
+            return 0;
+        }
+
+        v->pct = false;
+        v->i = clamp_i32(strtol(s, NULL, 10));
+        v->off = 0;
+        v->is_auto = false;
+        return 0;
+    }
+
+    return -1;
+}
+
+static void default_val(struct val *v, bool full) {
+    v->pct = full;
+    v->f = 1.0f;
+    v->i = 0;
+    v->off = 0;
+    v->is_auto = false;
+}
+
+static void parse_style_fields(lua_State *L, int idx, struct style *st) {
+    lua_getfield(L, idx, "color");
+    const char *color = lua_tostring(L, -1);
+    if (color) {
+        st->color = parse_color(color);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "border_color");
+    const char *bc = lua_tostring(L, -1);
+    if (bc) {
+        st->border_color = parse_color(bc);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "radius");
+    if (lua_isnumber(L, -1)) {
+        st->radius = (int32_t)lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "border");
+    if (lua_isnumber(L, -1)) {
+        st->border = (int32_t)lua_tointeger(L, -1);
+    }
+    lua_pop(L, 1);
+}
+
+static void copy_str(char *dst, const char *src, size_t size) {
+    if (size == 0) {
+        return;
+    }
+
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+
+    size_t n = strlen(src);
+
+    if (n >= size) {
+        n = size - 1;
+    }
+
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+static int32_t clamp_i32(int64_t v) {
+    if (v > INT32_MAX) {
+        return INT32_MAX;
+    }
+
+    if (v < INT32_MIN) {
+        return INT32_MIN;
+    }
+
+    return (int32_t)v;
+}
+
+static float clampf(float v, float lo, float hi) {
+    if (v < lo) {
+        return lo;
+    }
+
+    if (v > hi) {
+        return hi;
+    }
+
+    return v;
+}
+
+static int32_t clamp_i32_range(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) {
+        return lo;
+    }
+
+    if (v > hi) {
+        return hi;
+    }
+
+    return v;
+}
+
+static double clampd(double v, double lo, double hi) {
+    if (v < lo) {
+        return lo;
+    }
+
+    if (v > hi) {
+        return hi;
+    }
+
+    return v;
+}
+
+static int32_t roundf_i32(float v) {
+    return (int32_t)(v >= 0.0f ? v + 0.5f : v - 0.5f);
+}
+
+static int parse_easing(const char *s) {
+    if (!s) {
+        return EASE_SMOOTH;
+    }
+
+    if (strcmp(s, "linear") == 0) {
+        return EASE_LINEAR;
+    }
+
+    if (strcmp(s, "smooth") == 0 || strcmp(s, "smoothstep") == 0) {
+        return EASE_SMOOTH;
+    }
+
+    if (strcmp(s, "ease_in_out") == 0 || strcmp(s, "ease-in-out") == 0) {
+        return EASE_EASE_IN_OUT;
+    }
+
+    if (strcmp(s, "spring") == 0) {
+        return EASE_SPRING;
+    }
+
+    return EASE_SMOOTH;
+}
+
+static int parse_drawer(const char *s) {
+    if (!s) {
+        return DRAWER_NONE;
+    }
+
+    if (strcmp(s, "horizontal") == 0 || strcmp(s, "h") == 0) {
+        return DRAWER_HORIZONTAL;
+    }
+
+    if (strcmp(s, "vertical") == 0 || strcmp(s, "v") == 0) {
+        return DRAWER_VERTICAL;
+    }
+
+    return DRAWER_NONE;
+}
+
+static int parse_side(const char *s) {
+    if (!s) {
+        return POPUP_BOTTOM;
+    }
+
+    if (strcmp(s, "top") == 0) {
+        return POPUP_TOP;
+    }
+
+    if (strcmp(s, "left") == 0) {
+        return POPUP_LEFT;
+    }
+
+    if (strcmp(s, "right") == 0) {
+        return POPUP_RIGHT;
+    }
+
+    return POPUP_BOTTOM;
+}
+
+static void tooltip_defaults(struct tooltip_spec *t) {
+    memset(t, 0, sizeof(*t));
+    t->delay = 500;
+    copy_str(t->font, "monospace", FONT_LEN);
+    t->size = 14;
+    t->padding = 6;
+    t->max_width = 320;
+    t->color = 0xe8e8f0ff;
+    t->background = 0x12121aff;
+    t->border_color = 0x2a2a35ff;
+    t->border = 1;
+    t->radius = 8;
+    t->offset_x = 12;
+    t->offset_y = 18;
+}
+
+static void parse_tooltip_spec(lua_State *L, int idx, struct tooltip_spec *t) {
+    lua_getfield(L, idx, "delay");
+    if (lua_isnumber(L, -1)) {
+        t->delay = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 10000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "font");
+    const char *font = lua_tostring(L, -1);
+    if (font) {
+        copy_str(t->font, font, FONT_LEN);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "size");
+    if (lua_isnumber(L, -1)) {
+        t->size = clamp_i32_range((int32_t)lua_tointeger(L, -1), 1, 256);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "padding");
+    if (lua_isnumber(L, -1)) {
+        t->padding = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 128);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "max_width");
+    if (lua_isnumber(L, -1)) {
+        t->max_width = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "color");
+    const char *color = lua_tostring(L, -1);
+    if (color) {
+        t->color = parse_color(color);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "background");
+    const char *bg = lua_tostring(L, -1);
+    if (bg) {
+        t->background = parse_color(bg);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "border_color");
+    const char *bc = lua_tostring(L, -1);
+    if (bc) {
+        t->border_color = parse_color(bc);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "border");
+    if (lua_isnumber(L, -1)) {
+        t->border = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 64);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "radius");
+    if (lua_isnumber(L, -1)) {
+        t->radius = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 256);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "offset_x");
+    if (lua_isnumber(L, -1)) {
+        t->offset_x = clamp_i32_range((int32_t)lua_tointeger(L, -1), -4096, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "offset_y");
+    if (lua_isnumber(L, -1)) {
+        t->offset_y = clamp_i32_range((int32_t)lua_tointeger(L, -1), -4096, 4096);
+    }
+    lua_pop(L, 1);
+}
+
+static float parse_fraction_text(const char *text) {
+    if (!text || !text[0]) {
+        return -1.0f;
+    }
+
+    const char *p = text;
+
+    while (*p) {
+        if ((*p >= '0' && *p <= '9') || *p == '.') {
+            break;
+        }
+        p++;
+    }
+
+    if (!*p) {
+        return -1.0f;
+    }
+
+    char *end = NULL;
+    double v = strtod(p, &end);
+
+    if (end == p) {
+        return -1.0f;
+    }
+
+    while (*end == ' ' || *end == '\t') {
+        end++;
+    }
+
+    if (*end == '%') {
+        v /= 100.0;
+    } else if (v > 1.0) {
+        return -1.0f;
+    }
+
+    return clampf((float)v, 0.0f, 1.0f);
+}
+
+static float ease_value(int easing, float t) {
+    t = clampf(t, 0.0f, 1.0f);
+
+    if (easing == EASE_LINEAR) {
+        return t;
+    }
+
+    if (easing == EASE_EASE_IN_OUT) {
+        if (t < 0.5f) {
+            return 2.0f * t * t;
+        }
+
+        float f = 2.0f - 2.0f * t;
+        return 1.0f - (f * f) * 0.5f;
+    }
+
+    if (easing == EASE_SPRING) {
+        float x = 1.0f - expf(-6.0f * t) * cosf(12.0f * t);
+        return clampf(x, 0.0f, 1.2f);
+    }
+
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void anim_begin(struct anim_channel *a, const float *target, uint32_t mask, int64_t now) {
+    memcpy(a->from, a->cur, sizeof(a->from));
+    memcpy(a->to, a->cur, sizeof(a->to));
+
+    for (int i = 0; i < ANIM_FLOATS; i++) {
+        if (mask & (1u << i)) {
+            a->to[i] = target[i];
+        }
+    }
+
+    a->mask = mask;
+    a->start = now;
+    a->active = 1;
+
+    if (a->duration <= 0) {
+        memcpy(a->cur, a->to, sizeof(a->cur));
+        a->active = 0;
+    }
+}
+
+static int anim_advance(struct anim_channel *a, int64_t now) {
+    if (!a->active) {
+        return 0;
+    }
+
+    int64_t dt = now - a->start;
+
+    if (dt < 0) {
+        dt = 0;
+    }
+
+    if (a->duration <= 0 || dt >= a->duration) {
+        memcpy(a->cur, a->to, sizeof(a->cur));
+        a->active = 0;
+        return 1;
+    }
+
+    float t = (float)dt / (float)a->duration;
+    float e = ease_value(a->easing, t);
+
+    for (int i = 0; i < ANIM_FLOATS; i++) {
+        if (a->mask & (1u << i)) {
+            a->cur[i] = a->from[i] + (a->to[i] - a->from[i]) * e;
+        }
+    }
+
+    return 1;
+}
+
+static int32_t eval_val(const struct val *v, int32_t parent_size) {
+    if (v->is_auto) {
+        return 0;
+    }
+
+    if (v->pct) {
+        double d = (double)parent_size * v->f + (double)v->off;
+        d = clampd(d, -1000000.0, 1000000.0);
+        return (int32_t)(d >= 0.0 ? d + 0.5 : d - 0.5);
+    }
+
+    return v->i;
+}
+
+static void scene_measure(struct shell *shell, struct output *output) {
+    double s = output->fscale > 0.0 ? output->fscale : 1.0;
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+
+        if (n->shape != SHAPE_TEXT || !n->measure_dirty) {
+            continue;
+        }
+
+        int32_t size_px = (int32_t)(n->font_size * s + 0.5);
+        size_px = clamp_i32_range(size_px, 1, 4096);
+
+        int32_t asc = 0;
+        int32_t desc = 0;
+        int32_t wpx = render_measure_text(shell, n->font, size_px, n->text, &asc, &desc);
+
+        n->tw = (int32_t)((double)wpx / s + 0.5);
+        n->th = (int32_t)((double)(asc - desc) / s + 0.5);
+        n->asc = (int32_t)((double)asc / s + 0.5);
+
+        if (n->w_auto) {
+            n->rw = n->tw > n->min_w ? n->tw : n->min_w;
+        }
+
+        if (n->h_auto) {
+            n->rh = n->th > n->min_h ? n->th : n->min_h;
+        }
+
+        n->measure_dirty = 0;
+    }
+}
+
+static void apply_geom_values(struct node *n) {
+    n->rx = roundf_i32(n->geom_anim.cur[ANIM_X]);
+    n->ry = roundf_i32(n->geom_anim.cur[ANIM_Y]);
+    n->rw = roundf_i32(n->geom_anim.cur[ANIM_W]);
+    n->rh = roundf_i32(n->geom_anim.cur[ANIM_H]);
+
+    if (n->rw < 0) {
+        n->rw = 0;
+    }
+
+    if (n->rh < 0) {
+        n->rh = 0;
+    }
+}
+
+static void set_static_geom_float(struct node *n, const float *t) {
+    memcpy(n->geom_anim.cur, t, sizeof(n->geom_anim.cur));
+    memcpy(n->geom_anim.from, t, sizeof(n->geom_anim.from));
+    memcpy(n->geom_anim.to, t, sizeof(n->geom_anim.to));
+    n->geom_anim.mask = 0;
+    n->geom_anim.active = 0;
+}
+
+static void set_static_geom_int(struct node *n, int32_t x, int32_t y, int32_t w, int32_t h, float opacity) {
+    float t[ANIM_FLOATS];
+    memset(t, 0, sizeof(t));
+    t[ANIM_X] = (float)x;
+    t[ANIM_Y] = (float)y;
+    t[ANIM_W] = (float)w;
+    t[ANIM_H] = (float)h;
+    t[ANIM_OPACITY] = opacity;
+    set_static_geom_float(n, t);
+}
+
+static void clamp_popup_rect(int32_t *x, int32_t *y, int32_t *w, int32_t *h, int32_t sw, int32_t sh) {
+    if (sw <= 0) {
+        sw = 1;
+    }
+
+    if (sh <= 0) {
+        sh = 1;
+    }
+
+    if (*w > sw) {
+        *w = sw;
+    }
+
+    if (*h > sh) {
+        *h = sh;
+    }
+
+    if (*x < 0) {
+        *x = 0;
+    }
+
+    if (*y < 0) {
+        *y = 0;
+    }
+
+    if (*x + *w > sw) {
+        *x = sw - *w;
+    }
+
+    if (*y + *h > sh) {
+        *y = sh - *h;
+    }
+
+    if (*x < 0) {
+        *x = 0;
+    }
+
+    if (*y < 0) {
+        *y = 0;
+    }
+}
+
+static void popup_target(struct output *output, struct node *n, int open, float *t) {
+    memset(t, 0, sizeof(float) * ANIM_FLOATS);
+
+    int32_t w = n->open_w > 0 ? n->open_w : 1;
+    int32_t h = n->open_h > 0 ? n->open_h : 1;
+    int32_t x = 0;
+    int32_t y = 0;
+
+    struct node *a = NULL;
+
+    if (n->anchor >= 0 && n->anchor < output->node_count) {
+        a = &output->nodes[n->anchor];
+    }
+
+    if (a) {
+        switch (n->side) {
+        case POPUP_TOP:
+            x = a->rx + (a->rw - w) / 2;
+            y = a->ry - h - n->offset;
+            break;
+        case POPUP_LEFT:
+            x = a->rx - w - n->offset;
+            y = a->ry + (a->rh - h) / 2;
+            break;
+        case POPUP_RIGHT:
+            x = a->rx + a->rw + n->offset;
+            y = a->ry + (a->rh - h) / 2;
+            break;
+        default:
+            x = a->rx + (a->rw - w) / 2;
+            y = a->ry + a->rh + n->offset;
+            break;
+        }
+    } else {
+        int32_t sw = output->width > 0 ? output->width : 1;
+        int32_t sh = output->height > 0 ? output->height : 1;
+        x = eval_val(&n->vx, sw);
+        y = eval_val(&n->vy, sh);
+    }
+
+    if (!open) {
+        switch (n->side) {
+        case POPUP_TOP:
+            y += n->closed_offset;
+            break;
+        case POPUP_LEFT:
+            x += n->closed_offset;
+            break;
+        case POPUP_RIGHT:
+            x -= n->closed_offset;
+            break;
+        default:
+            y -= n->closed_offset;
+            break;
+        }
+    }
+
+    int32_t sw;
+    int32_t sh;
+
+    if (n->reserve) {
+        sw = output->reserve_width > 0 ? output->reserve_width : output->width;
+        sh = output->reserve_height > 0 ? output->reserve_height : output->height;
+    } else {
+        y -= output->exclusive_zone;
+        sw = output->width > 0 ? output->width : 1;
+        sh = output->height > 0 ? output->height : 1;
+    }
+
+    if (sw <= 0) {
+        sw = 1;
+    }
+
+    if (sh <= 0) {
+        sh = 1;
+    }
+
+    if (w > sw) {
+        w = sw;
+    }
+
+    if (h > sh) {
+        h = sh;
+    }
+
+    if (x < 0) {
+        x = 0;
+    }
+
+    if (x + w > sw) {
+        x = sw - w;
+    }
+
+    if (x < 0) {
+        x = 0;
+    }
+
+    if (y + h > sh) {
+        y = sh - h;
+    }
+
+    t[ANIM_X] = (float)x;
+    t[ANIM_Y] = (float)y;
+    t[ANIM_W] = (float)w;
+    t[ANIM_H] = (float)h;
+    t[ANIM_OPACITY] = open ? 1.0f : 0.0f;
+}
+
+static void scene_pack_pass(struct output *output) {
+    for (int pi = -1; pi < output->node_count; pi++) {
+        int32_t prx = 0;
+        int32_t prw = 0;
+
+        if (pi >= 0) {
+            prx = output->nodes[pi].rx;
+            prw = output->nodes[pi].rw;
+        }
+
+        for (int g = PACK_LEFT; g <= PACK_CENTER; g++) {
+            int idxs[MAX_NODES];
+            int m = 0;
+            int32_t W = 0;
+
+            for (int k = 0; k < output->node_count && m < MAX_NODES; k++) {
+                struct node *c = &output->nodes[k];
+
+                if (c->parent != pi || c->pack != g) {
+                    continue;
+                }
+
+                if (c->popup || !c->visible || c->rw <= 0) {
+                    continue;
+                }
+
+                if (m > 0) {
+                    W += output->nodes[idxs[m - 1]].gap;
+                }
+
+                W += c->rw;
+                idxs[m++] = k;
+            }
+
+            if (m == 0) {
+                continue;
+            }
+
+            if (pi < 0) {
+                prw = output->nodes[idxs[0]].reserve && output->reserve_width > 0 ?
+                      output->reserve_width : output->width;
+                if (prw <= 0) {
+                    prw = 1;
+                }
+            }
+
+            int32_t inset = eval_val(&output->nodes[idxs[0]].vx, prw);
+            int32_t cur;
+
+            if (g == PACK_LEFT) {
+                cur = prx + inset;
+            } else if (g == PACK_RIGHT) {
+                cur = prx + prw - W - inset;
+            } else {
+                cur = prx + (prw - W) / 2;
+            }
+
+            for (int q = 0; q < m; q++) {
+                struct node *c = &output->nodes[idxs[q]];
+
+                if (q > 0) {
+                    cur += output->nodes[idxs[q - 1]].gap;
+                }
+
+                c->rx = cur;
+
+                if (!(c->geom_anim.mask & (1u << ANIM_X))) {
+                    c->geom_anim.cur[ANIM_X] = (float)cur;
+                    c->geom_anim.from[ANIM_X] = (float)cur;
+                    c->geom_anim.to[ANIM_X] = (float)cur;
+                }
+
+                cur += c->rw;
+            }
+        }
+    }
+}
+
+static void scene_text_align(struct output *output) {
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+
+        if (n->shape != SHAPE_TEXT) {
+            continue;
+        }
+
+        if (n->align_h == ALIGN_CENTER) {
+            n->tx = n->rx + (n->rw - n->tw) / 2;
+        } else if (n->align_h == ALIGN_RIGHT) {
+            n->tx = n->rx + n->rw - n->tw;
+        } else {
+            n->tx = n->rx;
+        }
+
+        if (n->align_v == ALIGN_TOP) {
+            n->ty = n->ry;
+        } else if (n->align_v == ALIGN_BOTTOM) {
+            n->ty = n->ry + n->rh - n->th;
+        } else {
+            n->ty = n->ry + (n->rh - n->th) / 2;
+        }
+    }
+}
+
+static void scene_layout_base(struct shell *shell, struct output *output) {
+    scene_measure(shell, output);
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+        int32_t px = 0;
+        int32_t py = 0;
+        int32_t pw = 1;
+        int32_t ph = 1;
+
+        if (n->parent >= 0 && n->parent < output->node_count) {
+            struct node *p = &output->nodes[n->parent];
+            px = p->rx;
+            py = p->ry;
+            pw = p->rw;
+            ph = p->rh;
+        } else if (n->reserve) {
+            pw = output->reserve_width > 0 ? output->reserve_width : output->width;
+            ph = output->reserve_height > 0 ? output->reserve_height : output->height;
+        } else {
+            pw = output->width;
+            ph = output->height;
+        }
+
+        if (pw <= 0) {
+            pw = 1;
+        }
+
+        if (ph <= 0) {
+            ph = 1;
+        }
+
+        int32_t x = px + eval_val(&n->vx, pw);
+        int32_t y = py + eval_val(&n->vy, ph);
+        int32_t w = n->w_auto ? n->tw : eval_val(&n->vw, pw);
+        int32_t h = n->h_auto ? n->th : eval_val(&n->vh, ph);
+
+        if (w < n->min_w) {
+            w = n->min_w;
+        }
+
+        if (h < n->min_h) {
+            h = n->min_h;
+        }
+
+        if (w < 0) {
+            w = 0;
+        }
+
+        if (h < 0) {
+            h = 0;
+        }
+
+        n->rx = x;
+        n->ry = y;
+        n->rw = w;
+        n->rh = h;
+    }
+
+    scene_pack_pass(output);
+    scene_text_align(output);
+}
+
+static void scene_layout_full(struct shell *shell, struct output *output) {
+    scene_measure(shell, output);
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+
+        if (n->popup) {
+            continue;
+        }
+
+        if (n->geom_anim.active) {
+            continue;
+        }
+
+        int32_t px = 0;
+        int32_t py = 0;
+        int32_t pw = 1;
+        int32_t ph = 1;
+
+        if (n->parent >= 0 && n->parent < output->node_count) {
+            struct node *p = &output->nodes[n->parent];
+            px = p->rx;
+            py = p->ry;
+            pw = p->rw;
+            ph = p->rh;
+        } else if (n->reserve) {
+            pw = output->reserve_width > 0 ? output->reserve_width : output->width;
+            ph = output->reserve_height > 0 ? output->reserve_height : output->height;
+        } else {
+            pw = output->width;
+            ph = output->height;
+        }
+
+        if (pw <= 0) {
+            pw = 1;
+        }
+
+        if (ph <= 0) {
+            ph = 1;
+        }
+
+        int32_t x = px + eval_val(&n->vx, pw);
+        int32_t y = py + eval_val(&n->vy, ph);
+        int32_t w = n->w_auto ? n->tw : eval_val(&n->vw, pw);
+        int32_t h = n->h_auto ? n->th : eval_val(&n->vh, ph);
+
+        if (n->drawer == DRAWER_HORIZONTAL) {
+            w = n->open ? n->open_w : n->closed_w;
+            h = n->open_h;
+        } else if (n->drawer == DRAWER_VERTICAL) {
+            w = n->open_w;
+            h = n->open ? n->open_h : n->closed_h;
+        }
+
+        if (w < n->min_w && n->drawer == DRAWER_NONE) {
+            w = n->min_w;
+        }
+
+        if (h < n->min_h && n->drawer == DRAWER_NONE) {
+            h = n->min_h;
+        }
+
+        if (w < 0) {
+            w = 0;
+        }
+
+        if (h < 0) {
+            h = 0;
+        }
+
+        n->rx = x;
+        n->ry = y;
+        n->rw = w;
+        n->rh = h;
+        set_static_geom_int(n, x, y, w, h, 1.0f);
+    }
+
+    scene_pack_pass(output);
+    scene_text_align(output);
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+
+        if (!n->popup) {
+            continue;
+        }
+
+        if (n->geom_anim.active) {
+            continue;
+        }
+
+        float t[ANIM_FLOATS];
+        popup_target(output, n, n->open, t);
+        set_static_geom_float(n, t);
+        apply_geom_values(n);
+    }
+}
+
+static void scene_setup_anim(struct output *output) {
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+        float t[ANIM_FLOATS];
+
+        memset(t, 0, sizeof(t));
+        style_to_floats(&n->styles[STATE_BASE], t);
+        memcpy(n->style_anim.cur, t, sizeof(n->style_anim.cur));
+        memcpy(n->style_anim.from, t, sizeof(n->style_anim.from));
+        memcpy(n->style_anim.to, t, sizeof(n->style_anim.to));
+        n->style_anim.duration = n->style_duration;
+        n->style_anim.easing = n->style_easing;
+        n->style_anim.mask = ANIM_MASK_STYLE;
+        n->style_anim.active = 0;
+
+        memset(t, 0, sizeof(t));
+        t[ANIM_X] = (float)n->rx;
+        t[ANIM_Y] = (float)n->ry;
+        t[ANIM_W] = (float)n->rw;
+        t[ANIM_H] = (float)n->rh;
+        t[ANIM_OPACITY] = 1.0f;
+        memcpy(n->geom_anim.cur, t, sizeof(n->geom_anim.cur));
+        memcpy(n->geom_anim.from, t, sizeof(n->geom_anim.from));
+        memcpy(n->geom_anim.to, t, sizeof(n->geom_anim.to));
+        n->geom_anim.duration = n->geom_duration;
+        n->geom_anim.easing = n->geom_easing;
+        n->geom_anim.mask = 0;
+        n->geom_anim.active = 0;
+
+        memset(t, 0, sizeof(t));
+        t[ANIM_FRACTION] = n->fraction;
+        memcpy(n->frac_anim.cur, t, sizeof(n->frac_anim.cur));
+        memcpy(n->frac_anim.from, t, sizeof(n->frac_anim.from));
+        memcpy(n->frac_anim.to, t, sizeof(n->frac_anim.to));
+        n->frac_anim.duration = n->geom_duration;
+        n->frac_anim.easing = n->geom_easing;
+        n->frac_anim.mask = ANIM_MASK_FRACTION;
+        n->frac_anim.active = 0;
+
+        memset(t, 0, sizeof(t));
+        t[ANIM_FADE] = 1.0f;
+        memcpy(n->fade_anim.cur, t, sizeof(n->fade_anim.cur));
+        memcpy(n->fade_anim.from, t, sizeof(n->fade_anim.from));
+        memcpy(n->fade_anim.to, t, sizeof(n->fade_anim.to));
+        n->fade_anim.duration = n->geom_duration;
+        n->fade_anim.easing = EASE_SMOOTH;
+        n->fade_anim.mask = ANIM_MASK_FADE;
+        n->fade_anim.active = 0;
+
+        n->open_w = n->rw;
+        n->open_h = n->rh;
+
+        if (n->closed_w < 0) {
+            n->closed_w = 0;
+        }
+
+        if (n->closed_h < 0) {
+            n->closed_h = 0;
+        }
+
+        n->closing = 0;
+        n->eff_alpha = 1.0f;
+        n->style_dirty = 0;
+        n->visible = n->open || (n->popup == 0 && n->drawer == DRAWER_NONE);
+    }
+}
+
+static void scene_refresh_styles(struct shell *shell, struct output *output, struct node *n) {
+    for (int s = 0; s < 3; s++) {
+        n->styles[s] = n->base_styles[s];
+    }
+
+    if (!shell->lua || n->style_ref == LUA_NOREF) {
+        n->style_dirty = 1;
+        return;
+    }
+
+    for (int s = 0; s < 3; s++) {
+        lua_rawgeti(shell->lua, LUA_REGISTRYINDEX, n->style_ref);
+        lua_pushstring(shell->lua, output->name);
+        lua_pushstring(shell->lua, n->name);
+        lua_pushinteger(shell->lua, s);
+        lua_pushstring(shell->lua, n->text);
+        lua_pushnumber(shell->lua, n->fraction);
+
+        if (lua_pcall(shell->lua, 5, 1, 0) == LUA_OK) {
+            if (lua_istable(shell->lua, -1)) {
+                parse_style_fields(shell->lua, -1, &n->styles[s]);
+            }
+            lua_pop(shell->lua, 1);
+        } else {
+            fprintf(stderr, "vult-overlay: on_style: %s\n", lua_tostring(shell->lua, -1));
+            lua_pop(shell->lua, 1);
+        }
+    }
+
+    n->style_dirty = 1;
+}
+
+static void scene_sync_style_anim(struct shell *shell, struct output *output, struct node *n, int64_t now) {
+    (void)shell;
+
+    if (!n->style_dirty) {
+        return;
+    }
+
+    float t[ANIM_FLOATS];
+    memset(t, 0, sizeof(t));
+    style_to_floats(&n->styles[n->state], t);
+
+    int diff = 0;
+    for (int i = 0; i < 10; i++) {
+        if (fabsf(t[i] - n->style_anim.cur[i]) > 0.0001f) {
+            diff = 1;
+            break;
+        }
+    }
+
+    if (!diff) {
+        n->style_dirty = 0;
+        return;
+    }
+
+    n->style_anim.duration = n->style_duration;
+    n->style_anim.easing = n->style_easing;
+    anim_begin(&n->style_anim, t, ANIM_MASK_STYLE, now);
+    n->style_dirty = 0;
+
+    if (n->reserve) {
+        output->reserve_dirty = true;
+    } else {
+        output->dirty = true;
+    }
+}
+
+static void scene_mark_dirty(struct output *output, struct node *n) {
+    if (n->reserve) {
+        output->reserve_dirty = true;
+        output->reserve_region_dirty = true;
+    } else {
+        output->dirty = true;
+        output->region_dirty = true;
+    }
+}
+
+int scene_node_visible(struct output *output, struct node *node) {
+    struct node *n = node;
+    int guard = 0;
+
+    while (n && guard++ < MAX_NODES) {
+        if (!n->visible) {
+            return 0;
+        }
+
+        if (n->rw <= 0 || n->rh <= 0) {
+            return 0;
+        }
+
+        if (n->geom_anim.cur[ANIM_OPACITY] <= 0.001f) {
+            return 0;
+        }
+
+        if (n->fade_anim.cur[ANIM_FADE] <= 0.001f) {
+            return 0;
+        }
+
+        if (n->parent < 0) {
+            return 1;
+        }
+
+        if (n->parent >= output->node_count) {
+            return 0;
+        }
+
+        n = &output->nodes[n->parent];
+    }
+
+    return 0;
+}
+
+static int parse_node(lua_State *L, int idx, struct scene_spec *spec, struct node_spec *n) {
+    memset(n, 0, sizeof(*n));
+
+    n->click_ref = LUA_NOREF;
+    n->scroll_ref = LUA_NOREF;
+    n->style_ref = LUA_NOREF;
+    n->data_ref = LUA_NOREF;
+    n->hover_ref = LUA_NOREF;
+    n->parent = -1;
+    n->shape = SHAPE_RECT;
+    n->interactive = false;
+    n->font_size = 16;
+    n->align_h = ALIGN_LEFT;
+    n->align_v = ALIGN_CENTER;
+    n->interval = 0;
+    n->is_stream = 0;
+    n->anim_ms = 120;
+    n->geom_anim_ms = 120;
+    n->pack = PACK_NONE;
+    n->gap = 8;
+    n->min_w = 0;
+    n->min_h = 0;
+    n->reserve = 0;
+    n->open = 1;
+    n->popup = 0;
+    n->drawer = DRAWER_NONE;
+    n->side = POPUP_BOTTOM;
+    n->offset = 8;
+    n->closed_offset = 12;
+    n->closed_w = 0;
+    n->closed_h = 0;
+    n->style_easing = EASE_SMOOTH;
+    n->geom_easing = EASE_SMOOTH;
+    n->fraction = 0.0f;
+    n->fraction_auto = 0;
+
+    lua_getfield(L, idx, "type");
+    const char *type = lua_tostring(L, -1);
+    lua_pop(L, 1);
+
+    if (!type) {
+        fprintf(stderr, "vult-overlay: node without type\n");
+        return -1;
+    }
+
+    n->shape = parse_shape(type);
+    n->fraction_auto = (n->shape == SHAPE_PROGRESS);
+
+    lua_getfield(L, idx, "name");
+    const char *name = lua_tostring(L, -1);
+    if (name) {
+        copy_str(n->name, name, NAME_LEN);
+    } else {
+        snprintf(n->name, NAME_LEN, "node%d", spec->count);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "parent");
+    const char *parent = lua_tostring(L, -1);
+    if (parent) {
+        for (int i = 0; i < spec->count; i++) {
+            if (strcmp(spec->nodes[i].name, parent) == 0) {
+                n->parent = i;
+                break;
+            }
+        }
+        if (n->parent < 0) {
+            fprintf(stderr, "vult-overlay: unknown parent %s\n", parent);
+            lua_pop(L, 1);
+            return -1;
+        }
+    }
+    lua_pop(L, 1);
+
+    default_val(&n->x, false);
+    default_val(&n->y, false);
+    default_val(&n->w, true);
+    default_val(&n->h, true);
+
+    lua_getfield(L, idx, "x");
+    if (!lua_isnil(L, -1) && parse_val(L, -1, &n->x) < 0) {
+        lua_pop(L, 1);
+        return -1;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "y");
+    if (!lua_isnil(L, -1) && parse_val(L, -1, &n->y) < 0) {
+        lua_pop(L, 1);
+        return -1;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "w");
+    if (!lua_isnil(L, -1) && parse_val(L, -1, &n->w) < 0) {
+        lua_pop(L, 1);
+        return -1;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "h");
+    if (!lua_isnil(L, -1) && parse_val(L, -1, &n->h) < 0) {
+        lua_pop(L, 1);
+        return -1;
+    }
+    lua_pop(L, 1);
+
+    n->styles[0].color = 0xffffffff;
+    n->styles[0].border_color = 0x00000000;
+    n->styles[0].radius = 0;
+    n->styles[0].border = 0;
+    parse_style_fields(L, idx, &n->styles[0]);
+
+    n->styles[1] = n->styles[0];
+    lua_getfield(L, idx, "hover");
+    if (lua_istable(L, -1)) {
+        parse_style_fields(L, -1, &n->styles[1]);
+    }
+    lua_pop(L, 1);
+
+    n->styles[2] = n->styles[0];
+    lua_getfield(L, idx, "press");
+    if (lua_istable(L, -1)) {
+        parse_style_fields(L, -1, &n->styles[2]);
+    }
+    lua_pop(L, 1);
+
+    n->text[0] = '\0';
+    lua_getfield(L, idx, "text");
+    const char *text = lua_tostring(L, -1);
+    if (text) {
+        copy_str(n->text, text, TEXT_LEN);
+    }
+    lua_pop(L, 1);
+
+    n->font[0] = '\0';
+    lua_getfield(L, idx, "font");
+    const char *font = lua_tostring(L, -1);
+    if (font) {
+        copy_str(n->font, font, FONT_LEN);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "size");
+    if (lua_isnumber(L, -1)) {
+        n->font_size = clamp_i32_range((int32_t)lua_tointeger(L, -1), 1, 256);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "align_h");
+    const char *ah = lua_tostring(L, -1);
+    if (ah) {
+        if (strcmp(ah, "center") == 0) {
+            n->align_h = ALIGN_CENTER;
+        } else if (strcmp(ah, "right") == 0) {
+            n->align_h = ALIGN_RIGHT;
+        }
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "align_v");
+    const char *av = lua_tostring(L, -1);
+    if (av) {
+        if (strcmp(av, "top") == 0) {
+            n->align_v = ALIGN_TOP;
+        } else if (strcmp(av, "bottom") == 0) {
+            n->align_v = ALIGN_BOTTOM;
+        }
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "interactive");
+    n->interactive = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    n->image[0] = '\0';
+    lua_getfield(L, idx, "image");
+    const char *image = lua_tostring(L, -1);
+    if (image) {
+        if (image[0] == '~' && image[1] == '/') {
+            const char *home = getenv("HOME");
+            if (home) {
+                snprintf(n->image, IMAGE_LEN, "%s%s", home, image + 1);
+            } else {
+                copy_str(n->image, image, IMAGE_LEN);
+            }
+        } else {
+            copy_str(n->image, image, IMAGE_LEN);
+        }
+    }
+    lua_pop(L, 1);
+
+    n->cmd[0] = '\0';
+    lua_getfield(L, idx, "exec");
+    const char *ex = lua_tostring(L, -1);
+    if (ex) {
+        copy_str(n->cmd, ex, CMD_LEN);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "stream");
+    const char *sm = lua_tostring(L, -1);
+    if (sm) {
+        copy_str(n->cmd, sm, CMD_LEN);
+        n->is_stream = 1;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "interval");
+    if (lua_isnumber(L, -1)) {
+        n->interval = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 86400000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "anim");
+    if (lua_isnumber(L, -1)) {
+        n->anim_ms = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 10000);
+        n->geom_anim_ms = n->anim_ms;
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "geom_anim");
+    if (lua_isnumber(L, -1)) {
+        n->geom_anim_ms = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 10000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "easing");
+    const char *ez = lua_tostring(L, -1);
+    if (ez) {
+        n->geom_easing = parse_easing(ez);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "style_easing");
+    const char *sez = lua_tostring(L, -1);
+    if (sez) {
+        n->style_easing = parse_easing(sez);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "pack");
+    const char *pk = lua_tostring(L, -1);
+    if (pk) {
+        if (strcmp(pk, "left") == 0) {
+            n->pack = PACK_LEFT;
+        } else if (strcmp(pk, "right") == 0) {
+            n->pack = PACK_RIGHT;
+        } else if (strcmp(pk, "center") == 0) {
+            n->pack = PACK_CENTER;
+        }
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "gap");
+    if (lua_isnumber(L, -1)) {
+        n->gap = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "min_w");
+    if (lua_isnumber(L, -1)) {
+        n->min_w = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 1000000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "min_h");
+    if (lua_isnumber(L, -1)) {
+        n->min_h = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 1000000);
+    }
+    lua_pop(L, 1);
+
+    n->tooltip[0] = '\0';
+    lua_getfield(L, idx, "tooltip");
+    const char *tip = lua_tostring(L, -1);
+    if (tip) {
+        copy_str(n->tooltip, tip, TEXT_LEN);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "reserve");
+    n->reserve = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "popup");
+    n->popup = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "drawer");
+    const char *dr = lua_tostring(L, -1);
+    if (dr) {
+        n->drawer = parse_drawer(dr);
+    }
+    lua_pop(L, 1);
+
+    int has_open = 0;
+    lua_getfield(L, idx, "open");
+    if (!lua_isnil(L, -1)) {
+        n->open = lua_toboolean(L, -1);
+        has_open = 1;
+    }
+    lua_pop(L, 1);
+
+    if (!has_open && (n->popup || n->drawer != DRAWER_NONE)) {
+        n->open = 0;
+    }
+
+    n->anchor[0] = '\0';
+    lua_getfield(L, idx, "anchor");
+    const char *anchor = lua_tostring(L, -1);
+    if (anchor) {
+        copy_str(n->anchor, anchor, NAME_LEN);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "side");
+    const char *side = lua_tostring(L, -1);
+    if (side) {
+        n->side = parse_side(side);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "offset");
+    if (lua_isnumber(L, -1)) {
+        n->offset = clamp_i32_range((int32_t)lua_tointeger(L, -1), -4096, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "closed_offset");
+    if (lua_isnumber(L, -1)) {
+        n->closed_offset = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "closed_w");
+    if (lua_isnumber(L, -1)) {
+        n->closed_w = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 1000000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "closed_h");
+    if (lua_isnumber(L, -1)) {
+        n->closed_h = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 1000000);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "fraction");
+    if (lua_isnumber(L, -1)) {
+        n->fraction = clampf((float)lua_tonumber(L, -1), 0.0f, 1.0f);
+        n->fraction_auto = 0;
+    }
+    lua_pop(L, 1);
+
+    n->radius_top = n->styles[0].radius;
+    lua_getfield(L, idx, "radius_top");
+    if (lua_isnumber(L, -1)) {
+        n->radius_top = clamp_i32_range((int32_t)lua_tointeger(L, -1), -256, 256);
+    }
+    lua_pop(L, 1);
+
+    n->radius_bottom = n->styles[0].radius;
+    lua_getfield(L, idx, "radius_bottom");
+    if (lua_isnumber(L, -1)) {
+        n->radius_bottom = clamp_i32_range((int32_t)lua_tointeger(L, -1), -256, 256);
+    }
+    lua_pop(L, 1);
+
+    n->no_top_border = 0;
+    lua_getfield(L, idx, "no_top_border");
+    n->no_top_border = lua_toboolean(L, -1);
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "on_click");
+    if (lua_isfunction(L, -1)) {
+        n->click_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    lua_getfield(L, idx, "on_scroll");
+    if (lua_isfunction(L, -1)) {
+        n->scroll_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    lua_getfield(L, idx, "on_style");
+    if (lua_isfunction(L, -1)) {
+        n->style_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    lua_getfield(L, idx, "on_data");
+    if (lua_isfunction(L, -1)) {
+        n->data_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    lua_getfield(L, idx, "on_hover");
+    if (lua_isfunction(L, -1)) {
+        n->hover_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    } else {
+        lua_pop(L, 1);
+    }
+
+    return 0;
+}
+
+static int parse_outputs(lua_State *L, struct scene_spec *specs, int *count) {
+    lua_getfield(L, -1, "outputs");
+    if (lua_isnil(L, -1)) {
+        lua_pop(L, 1);
+        return 0;
+    }
+
+    lua_pushnil(L);
+    while (lua_next(L, -2) != 0) {
+        if (lua_type(L, -2) != LUA_TSTRING || !lua_istable(L, -1)) {
+            lua_pop(L, 1);
+            continue;
+        }
+
+        if (*count >= MAX_SPECS) {
+            lua_pop(L, 1);
+            break;
+        }
+
+        struct scene_spec *spec = &specs[*count];
+        memset(spec, 0, sizeof(*spec));
+        copy_str(spec->key, lua_tostring(L, -2), NAME_LEN);
+        spec->count = 0;
+
+        spec->exclusive_zone = -2;
+        lua_getfield(L, -1, "exclusive_zone");
+        if (lua_isnumber(L, -1)) {
+            spec->exclusive_zone = clamp_i32((int64_t)lua_tointeger(L, -1));
+        } else if (lua_isstring(L, -1)) {
+            const char *s = lua_tostring(L, -1);
+            if (s && strcmp(s, "auto") == 0) {
+                spec->exclusive_zone = -2;
+            } else if (s && strcmp(s, "none") == 0) {
+                spec->exclusive_zone = 0;
+            } else if (s && strcmp(s, "ignore") == 0) {
+                spec->exclusive_zone = -1;
+            }
+        }
+        lua_pop(L, 1);
+
+        lua_getfield(L, -1, "nodes");
+        if (lua_istable(L, -1)) {
+            int n = (int)lua_rawlen(L, -1);
+            for (int i = 1; i <= n && spec->count < MAX_NODES; i++) {
+                lua_rawgeti(L, -1, i);
+                if (lua_istable(L, -1)) {
+                    if (parse_node(L, -1, spec, &spec->nodes[spec->count]) == 0) {
+                        spec->count++;
+                    } else {
+                        lua_pop(L, 2);
+                        return -1;
+                    }
+                }
+                lua_pop(L, 1);
+            }
+        }
+        lua_pop(L, 1);
+
+        (*count)++;
+        lua_pop(L, 1);
+    }
+
+    lua_pop(L, 1);
+    return 0;
+}
+
+static void unref_specs(lua_State *L, struct scene_spec *specs, int count) {
+    if (!L) {
+        return;
+    }
+
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < specs[i].count; j++) {
+            if (specs[i].nodes[j].click_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].click_ref);
+                specs[i].nodes[j].click_ref = LUA_NOREF;
+            }
+            if (specs[i].nodes[j].scroll_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].scroll_ref);
+                specs[i].nodes[j].scroll_ref = LUA_NOREF;
+            }
+            if (specs[i].nodes[j].style_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].style_ref);
+                specs[i].nodes[j].style_ref = LUA_NOREF;
+            }
+            if (specs[i].nodes[j].data_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].data_ref);
+                specs[i].nodes[j].data_ref = LUA_NOREF;
+            }
+            if (specs[i].nodes[j].hover_ref != LUA_NOREF) {
+                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].hover_ref);
+                specs[i].nodes[j].hover_ref = LUA_NOREF;
+            }
+        }
+    }
+}
+
+int scene_init(struct shell *shell) {
+    const char *override = getenv("VULT_OVERLAY_CONFIG");
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    const char *home = getenv("HOME");
+
+    if (override) {
+        snprintf(shell->config_path, sizeof(shell->config_path), "%s", override);
+    } else if (xdg) {
+        snprintf(shell->config_path, sizeof(shell->config_path), "%s/vult-overlay/config.lua", xdg);
+    } else if (home) {
+        snprintf(shell->config_path, sizeof(shell->config_path), "%s/.config/vult-overlay/config.lua", home);
+    } else {
+        fprintf(stderr, "vult-overlay: no config path\n");
+        return -1;
+    }
+
+    char tmp[PATH_LEN];
+    snprintf(tmp, sizeof(tmp), "%s", shell->config_path);
+    char *dir = dirname(tmp);
+    char tmp2[PATH_LEN];
+    snprintf(tmp2, sizeof(tmp2), "%s", shell->config_path);
+    char *base = basename(tmp2);
+    copy_str(shell->config_name, base, NAME_LEN);
+
+    shell->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (shell->inotify_fd < 0) {
+        return -1;
+    }
+
+    shell->inotify_wd = inotify_add_watch(shell->inotify_fd, dir, IN_CLOSE_WRITE | IN_MOVED_TO);
+    if (shell->inotify_wd < 0) {
+        fprintf(stderr, "vult-overlay: cannot watch %s\n", dir);
+    }
+
+    if (access(shell->config_path, R_OK) != 0) {
+        fprintf(stderr, "vult-overlay: config not found: %s\n", shell->config_path);
+    }
+
+    return 0;
+}
+
+static struct shell *g_api_shell;
+
+static struct node *api_find_node(const char *out_name, const char *node_name, struct output **outp) {
+    for (int i = 0; i < g_api_shell->output_count; i++) {
+        struct output *o = &g_api_shell->outputs[i];
+        if (strcmp(o->name, out_name) != 0) {
+            continue;
+        }
+        for (int k = 0; k < o->node_count; k++) {
+            if (strcmp(o->nodes[k].name, node_name) == 0) {
+                if (outp) {
+                    *outp = o;
+                }
+                return &o->nodes[k];
+            }
+        }
+    }
+    return NULL;
+}
+
+static int api_exec(lua_State *L) {
+    const char *cmd = lua_tostring(L, 1);
+    if (!cmd || !cmd[0]) {
+        return 0;
+    }
+
+    pid_t pid = fork();
+
+    if (pid == 0) {
+        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        _exit(127);
+    }
+
+    return 0;
+}
+
+static int api_set_text(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    const char *txt = lua_tostring(L, 3);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && txt && o) {
+        copy_str(n->text, txt, TEXT_LEN);
+        scene_text_changed(g_api_shell, o, n);
+    }
+
+    return 0;
+}
+
+static int api_set_stream(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    const char *cmd = lua_tostring(L, 3);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && cmd && o) {
+        copy_str(n->cmd, cmd, CMD_LEN);
+        n->is_stream = 1;
+        n->interval = 0;
+        sources_sync_output(g_api_shell, o);
+        o->dirty = true;
+    }
+
+    return 0;
+}
+
+static int api_set_open(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    int open = lua_toboolean(L, 3);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && o) {
+        scene_set_open(g_api_shell, o, n, open);
+    }
+
+    return 0;
+}
+
+static int api_toggle(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && o) {
+        scene_toggle(g_api_shell, o, n);
+    }
+
+    return 0;
+}
+
+static int api_set_fraction(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    float f = (float)lua_tonumber(L, 3);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && o) {
+        scene_set_fraction(g_api_shell, o, n, f);
+    }
+
+    return 0;
+}
+
+static int api_set_image(lua_State *L) {
+    const char *out = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    const char *path = lua_tostring(L, 3);
+    struct output *o = NULL;
+    struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
+
+    if (n && o) {
+        scene_set_image(g_api_shell, o, n, path);
+    }
+
+    return 0;
+}
+
+int scene_load(struct shell *shell) {
+    lua_State *L = luaL_newstate();
+    if (!L) {
+        return -1;
+    }
+
+    luaL_openlibs(L);
+
+    g_api_shell = shell;
+    lua_newtable(L);
+    lua_pushcfunction(L, api_set_text);
+    lua_setfield(L, -2, "set_text");
+    lua_pushcfunction(L, api_set_stream);
+    lua_setfield(L, -2, "set_stream");
+    lua_pushcfunction(L, api_exec);
+    lua_setfield(L, -2, "exec");
+    lua_pushcfunction(L, api_set_open);
+    lua_setfield(L, -2, "set_open");
+    lua_pushcfunction(L, api_toggle);
+    lua_setfield(L, -2, "toggle");
+    lua_pushcfunction(L, api_set_fraction);
+    lua_setfield(L, -2, "set_fraction");
+    lua_pushcfunction(L, api_set_image);
+    lua_setfield(L, -2, "set_image");
+    lua_setglobal(L, "vult");
+
+    if (luaL_loadfile(L, shell->config_path) != LUA_OK || lua_pcall(L, 0, 1, 0) != LUA_OK) {
+        fprintf(stderr, "vult-overlay: %s\n", lua_tostring(L, -1));
+        lua_close(L);
+        return -1;
+    }
+
+    if (!lua_istable(L, -1)) {
+        fprintf(stderr, "vult-overlay: config must return a table\n");
+        lua_close(L);
+        return -1;
+    }
+
+    tooltip_defaults(&shell->tooltip_def);
+    lua_getfield(L, -1, "tooltip");
+    if (lua_istable(L, -1)) {
+        parse_tooltip_spec(L, -1, &shell->tooltip_def);
+    }
+    lua_pop(L, 1);
+
+    struct scene_spec *specs = calloc((size_t)MAX_SPECS, sizeof(*specs));
+    if (!specs) {
+        lua_close(L);
+        return -1;
+    }
+
+    int count = 0;
+
+    if (parse_outputs(L, specs, &count) < 0) {
+        free(specs);
+        lua_close(L);
+        return -1;
+    }
+
+    lua_pop(L, 1);
+
+    shell->hover_node = NULL;
+    shell->hover_output = NULL;
+    shell->press_node = NULL;
+    shell->press_output = NULL;
+    shell->tooltip.active = 0;
+    shell->tooltip.visible = 0;
+    shell->tooltip.output = NULL;
+
+    unref_specs(shell->lua, shell->specs, shell->spec_count);
+    if (shell->lua) {
+        lua_close(shell->lua);
+    }
+
+    memcpy(shell->specs, specs, sizeof(*specs) * (size_t)count);
+    shell->spec_count = count;
+    shell->lua = L;
+
+    free(specs);
+
+    texture_clear(shell);
+
+    for (int i = 0; i < shell->output_count; i++) {
+        struct output *o = &shell->outputs[i];
+        if (o->configured) {
+            scene_instantiate(shell, o);
+            wl_update_exclusive_zone(o);
+            o->region_dirty = true;
+            if (o->reserve_configured) {
+                o->reserve_region_dirty = true;
+                o->reserve_dirty = true;
+            }
+        }
+    }
+
+    return 0;
+}
+
+void style_to_floats(const struct style *st, float *out);
+
+void scene_instantiate(struct shell *shell, struct output *output) {
+    for (int i = 0; i < output->node_count; i++) {
+        if (output->nodes[i].tex >= 0) {
+            texture_release(shell, output->nodes[i].tex);
+        }
+    }
+
+    struct scene_spec *spec = NULL;
+    struct scene_spec *fallback = NULL;
+
+    for (int i = 0; i < shell->spec_count; i++) {
+        if (strcmp(shell->specs[i].key, output->name) == 0) {
+            spec = &shell->specs[i];
+            break;
+        }
+        if (strcmp(shell->specs[i].key, "*") == 0) {
+            fallback = &shell->specs[i];
+        }
+    }
+
+    if (!spec) {
+        spec = fallback;
+    }
+
+    output->node_count = 0;
+    shell->hover_node = NULL;
+    shell->hover_output = NULL;
+    shell->press_node = NULL;
+    shell->press_output = NULL;
+    shell->tooltip.active = 0;
+    shell->tooltip.visible = 0;
+    shell->tooltip.output = NULL;
+
+    if (!spec) {
+        output->dirty = true;
+        return;
+    }
+
+    for (int i = 0; i < spec->count && output->node_count < MAX_NODES; i++) {
+        struct node_spec *sn = &spec->nodes[i];
+        struct node *n = &output->nodes[output->node_count];
+
+        memset(n, 0, sizeof(*n));
+
+        copy_str(n->name, sn->name, NAME_LEN);
+        n->parent = sn->parent;
+        n->vx = sn->x;
+        n->vy = sn->y;
+        n->vw = sn->w;
+        n->vh = sn->h;
+        n->base_styles[0] = sn->styles[0];
+        n->base_styles[1] = sn->styles[1];
+        n->base_styles[2] = sn->styles[2];
+        n->styles[0] = sn->styles[0];
+        n->styles[1] = sn->styles[1];
+        n->styles[2] = sn->styles[2];
+        n->shape = sn->shape;
+        n->interactive = sn->interactive;
+        n->click_ref = sn->click_ref;
+        n->scroll_ref = sn->scroll_ref;
+        n->style_ref = sn->style_ref;
+        n->data_ref = sn->data_ref;
+        n->hover_ref = sn->hover_ref;
+        n->tex = -1;
+        n->art_track[0] = '\0';
+        n->art_best_w = 0;
+        n->art_best_h = 0;
+        copy_str(n->image, sn->image, IMAGE_LEN);
+        copy_str(n->tooltip, sn->tooltip, TEXT_LEN);
+        n->hover_start = 0;
+        n->state = STATE_BASE;
+        copy_str(n->text, sn->text, TEXT_LEN);
+        copy_str(n->font, sn->font, FONT_LEN);
+        n->font_size = sn->font_size;
+        n->align_h = sn->align_h;
+        n->align_v = sn->align_v;
+        copy_str(n->cmd, sn->cmd, CMD_LEN);
+        n->interval = sn->interval;
+        n->is_stream = sn->is_stream;
+        n->pack = sn->pack;
+        n->gap = sn->gap;
+        n->min_w = sn->min_w;
+        n->min_h = sn->min_h;
+        n->reserve = sn->reserve;
+        n->w_auto = sn->w.is_auto;
+        n->h_auto = sn->h.is_auto;
+        n->ox = sn->x.off;
+        n->open = sn->open;
+        n->popup = sn->popup;
+        n->drawer = sn->drawer;
+        n->side = sn->side;
+        n->offset = sn->offset;
+        n->closed_offset = sn->closed_offset;
+        n->closed_w = sn->closed_w;
+        n->closed_h = sn->closed_h;
+        n->style_duration = sn->anim_ms;
+        n->geom_duration = sn->geom_anim_ms;
+        n->style_easing = sn->style_easing;
+        n->geom_easing = sn->geom_easing;
+        n->fraction = sn->fraction;
+        n->fraction_auto = sn->fraction_auto;
+        n->radius_top = sn->radius_top;
+        n->radius_bottom = sn->radius_bottom;
+        n->no_top_border = sn->no_top_border;
+        n->anchor = -1;
+        copy_str(n->anchor_name, sn->anchor, NAME_LEN);
+        n->measure_dirty = 1;
+        n->visible = 1;
+        n->eff_alpha = 1.0f;
+        n->closing = 0;
+        n->style_dirty = 0;
+
+        if (sn->parent >= 0 && sn->parent < output->node_count) {
+            n->reserve = output->nodes[sn->parent].reserve;
+        }
+
+        if (sn->shape == SHAPE_IMAGE) {
+            n->tex = texture_acquire(shell, sn->image);
+        }
+
+        output->node_count++;
+    }
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+        if (!n->anchor_name[0]) {
+            continue;
+        }
+
+        n->anchor = -1;
+        for (int k = 0; k < output->node_count; k++) {
+            if (strcmp(output->nodes[k].name, n->anchor_name) == 0) {
+                n->anchor = k;
+                break;
+            }
+        }
+    }
+
+    scene_layout_base(shell, output);
+    scene_setup_anim(output);
+    scene_layout_full(shell, output);
+
+    output->exclusive_zone = spec->exclusive_zone;
+    if (output->exclusive_zone == -2) {
+        int64_t max_y = 0;
+        for (int i = 0; i < output->node_count; i++) {
+            struct node *n = &output->nodes[i];
+            if (n->parent != -1 || !n->reserve || n->popup) {
+                continue;
+            }
+            int64_t bottom = (int64_t)n->ry + (int64_t)n->rh;
+            if (bottom > max_y) {
+                max_y = bottom;
+            }
+        }
+        output->exclusive_zone = clamp_i32(max_y);
+    }
+
+    sources_sync_output(shell, output);
+    if (getenv("VULT_DEBUG")) {
+        for (int i = 0; i < output->node_count; i++) {
+            struct node *n = &output->nodes[i];
+            if (strcmp(n->name, "bar") == 0 || strcmp(n->name, "music_popup") == 0) {
+                fprintf(stderr, "rect %s reserve=%d x=%d y=%d w=%d h=%d bottom=%d\n",
+                        n->name, n->reserve, n->rx, n->ry, n->rw, n->rh, n->ry + n->rh);
+            }
+        }
+    }
+    output->dirty = true;
+    output->reserve_dirty = true;
+    output->region_dirty = true;
+    output->reserve_region_dirty = true;
+}
+
+void scene_layout(struct shell *shell, struct output *output) {
+    scene_layout_full(shell, output);
+}
+
+struct node *scene_hit(struct output *output, int32_t x, int32_t y, int reserve_only) {
+    for (int i = output->node_count - 1; i >= 0; i--) {
+        struct node *n = &output->nodes[i];
+
+        if (!n->interactive) {
+            continue;
+        }
+
+        if (n->reserve != reserve_only) {
+            continue;
+        }
+
+        if (!scene_node_visible(output, n)) {
+            continue;
+        }
+
+        if (x >= n->rx && x < n->rx + n->rw && y >= n->ry && y < n->ry + n->rh) {
+            return n;
+        }
+    }
+
+    return NULL;
+}
+
+void scene_click(struct shell *shell, struct output *output, struct node *node,
+                 uint32_t button, int32_t x, int32_t y) {
+    (void)shell;
+    (void)output;
+    (void)node;
+    (void)button;
+    (void)x;
+    (void)y;
+
+    if (!shell->lua || node->click_ref == LUA_NOREF) {
+        return;
+    }
+
+    lua_rawgeti(shell->lua, LUA_REGISTRYINDEX, node->click_ref);
+    lua_pushstring(shell->lua, output->name);
+    lua_pushstring(shell->lua, node->name);
+    lua_pushinteger(shell->lua, (lua_Integer)button);
+    lua_pushinteger(shell->lua, x);
+    lua_pushinteger(shell->lua, y);
+
+    if (lua_pcall(shell->lua, 5, 0, 0) != LUA_OK) {
+        fprintf(stderr, "vult-overlay: %s\n", lua_tostring(shell->lua, -1));
+        lua_pop(shell->lua, 1);
+    }
+}
+
+void scene_cleanup(struct shell *shell) {
+    unref_specs(shell->lua, shell->specs, shell->spec_count);
+    if (shell->lua) {
+        lua_close(shell->lua);
+        shell->lua = NULL;
+    }
+    if (shell->inotify_fd >= 0) {
+        close(shell->inotify_fd);
+        shell->inotify_fd = -1;
+    }
+}
+
+int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static float srgb_to_linear(float c) {
+    return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
+}
+
+void style_to_floats(const struct style *st, float *out) {
+    float a = (st->color & 0xff) / 255.0f;
+    out[0] = srgb_to_linear(((st->color >> 24) & 0xff) / 255.0f);
+    out[1] = srgb_to_linear(((st->color >> 16) & 0xff) / 255.0f);
+    out[2] = srgb_to_linear(((st->color >> 8) & 0xff) / 255.0f);
+    out[3] = a;
+    float ba = (st->border_color & 0xff) / 255.0f;
+    out[4] = srgb_to_linear(((st->border_color >> 24) & 0xff) / 255.0f);
+    out[5] = srgb_to_linear(((st->border_color >> 16) & 0xff) / 255.0f);
+    out[6] = srgb_to_linear(((st->border_color >> 8) & 0xff) / 255.0f);
+    out[7] = ba;
+    out[8] = (float)st->radius;
+    out[9] = (float)st->border;
+}
+
+void scene_set_state(struct shell *shell, struct output *output, struct node *node, int state) {
+    if (node->state == state) {
+        return;
+    }
+
+    node->state = (uint8_t)state;
+    scene_refresh_styles(shell, output, node);
+    scene_sync_style_anim(shell, output, node, now_ms());
+}
+
+void scene_text_changed(struct shell *shell, struct output *output, struct node *node) {
+    node->measure_dirty = 1;
+    scene_measure(shell, output);
+
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+        if (n->w_auto) {
+            n->open_w = n->tw > n->min_w ? n->tw : n->min_w;
+        }
+        if (n->h_auto) {
+            n->open_h = n->th > n->min_h ? n->th : n->min_h;
+        }
+    }
+
+    if (node->fraction_auto) {
+        float nf = parse_fraction_text(node->text);
+        if (nf >= 0.0f && fabsf(nf - node->fraction) > 0.0001f) {
+            node->fraction = nf;
+            float t[ANIM_FLOATS];
+            memset(t, 0, sizeof(t));
+            t[ANIM_FRACTION] = nf;
+            node->frac_anim.duration = node->geom_duration;
+            node->frac_anim.easing = node->geom_easing;
+            anim_begin(&node->frac_anim, t, ANIM_MASK_FRACTION, now_ms());
+        }
+    }
+
+    scene_refresh_styles(shell, output, node);
+    scene_sync_style_anim(shell, output, node, now_ms());
+    scene_layout_full(shell, output);
+    scene_mark_dirty(output, node);
+}
+
+void scene_set_fraction(struct shell *shell, struct output *output, struct node *node, float fraction) {
+    float f = clampf(fraction, 0.0f, 1.0f);
+
+    if (fabsf(f - node->fraction) <= 0.0001f) {
+        return;
+    }
+
+    node->fraction = f;
+
+    float t[ANIM_FLOATS];
+    memset(t, 0, sizeof(t));
+    t[ANIM_FRACTION] = f;
+
+    node->frac_anim.duration = node->geom_duration;
+    node->frac_anim.easing = node->geom_easing;
+    anim_begin(&node->frac_anim, t, ANIM_MASK_FRACTION, now_ms());
+
+    scene_refresh_styles(shell, output, node);
+    scene_sync_style_anim(shell, output, node, now_ms());
+    scene_mark_dirty(output, node);
+}
+
+void scene_set_image(struct shell *shell, struct output *output, struct node *node, const char *path) {
+    if (!node || node->shape != SHAPE_IMAGE) {
+        return;
+    }
+
+    if (!path || !path[0]) {
+        if (node->tex >= 0) {
+            texture_release(shell, node->tex);
+            node->tex = -1;
+        }
+        node->image[0] = '\0';
+        scene_mark_dirty(output, node);
+        return;
+    }
+
+    if (node->image[0] && strcmp(node->image, path) == 0) {
+        return;
+    }
+
+    int nt = texture_acquire(shell, path);
+    if (nt < 0) {
+        return;
+    }
+
+    if (node->tex >= 0) {
+        int32_t ow = shell->textures[node->tex].w;
+        int32_t oh = shell->textures[node->tex].h;
+        int32_t nw = shell->textures[nt].w;
+        int32_t nh = shell->textures[nt].h;
+        if ((int64_t)nw * (int64_t)nh <= (int64_t)ow * (int64_t)oh) {
+            texture_release(shell, nt);
+            return;
+        }
+    }
+
+    int old = node->tex;
+    node->tex = nt;
+    copy_str(node->image, path, IMAGE_LEN);
+
+    if (old >= 0 && old != nt) {
+        texture_release(shell, old);
+    }
+
+    node->fade_anim.cur[ANIM_FADE] = 0.0f;
+    node->fade_anim.from[ANIM_FADE] = 0.0f;
+
+    float t[ANIM_FLOATS];
+    memset(t, 0, sizeof(t));
+    t[ANIM_FADE] = 1.0f;
+
+    node->fade_anim.duration = node->geom_duration;
+    node->fade_anim.easing = EASE_SMOOTH;
+    anim_begin(&node->fade_anim, t, ANIM_MASK_FADE, now_ms());
+
+    scene_mark_dirty(output, node);
+}
+
+void scene_data(struct shell *shell, struct output *output, struct node *node, const char *line) {
+    if (!shell->lua || node->data_ref == LUA_NOREF || !line) {
+        return;
+    }
+
+    lua_rawgeti(shell->lua, LUA_REGISTRYINDEX, node->data_ref);
+    lua_pushstring(shell->lua, output->name);
+    lua_pushstring(shell->lua, node->name);
+    lua_pushstring(shell->lua, line);
+
+    if (lua_pcall(shell->lua, 3, 0, 0) != LUA_OK) {
+        fprintf(stderr, "vult-overlay: on_data: %s\n", lua_tostring(shell->lua, -1));
+        lua_pop(shell->lua, 1);
+    }
+}
+
+void scene_hover(struct shell *shell, struct output *output, struct node *node, int entered) {
+    if (!shell->lua || !node || node->hover_ref == LUA_NOREF) {
+        return;
+    }
+
+    lua_rawgeti(shell->lua, LUA_REGISTRYINDEX, node->hover_ref);
+    lua_pushstring(shell->lua, output->name);
+    lua_pushstring(shell->lua, node->name);
+    lua_pushboolean(shell->lua, entered);
+
+    if (lua_pcall(shell->lua, 3, 0, 0) != LUA_OK) {
+        fprintf(stderr, "vult-overlay: on_hover: %s\n", lua_tostring(shell->lua, -1));
+        lua_pop(shell->lua, 1);
+    }
+}
+
+void scene_set_open(struct shell *shell, struct output *output, struct node *node, int open) {
+    (void)shell;
+
+    open = open ? 1 : 0;
+
+    if (node->open == open && !node->geom_anim.active) {
+        return;
+    }
+
+    node->open = open;
+    node->closing = !open;
+
+    if (open) {
+        node->visible = 1;
+    }
+
+    float t[ANIM_FLOATS];
+    memset(t, 0, sizeof(t));
+
+    uint32_t mask = ANIM_MASK_GEOM;
+
+    if (node->popup) {
+        popup_target(output, node, open, t);
+    } else if (node->drawer == DRAWER_HORIZONTAL) {
+        t[ANIM_X] = (float)node->rx;
+        t[ANIM_Y] = (float)node->ry;
+        t[ANIM_W] = (float)(open ? node->open_w : node->closed_w);
+        t[ANIM_H] = (float)node->open_h;
+        t[ANIM_OPACITY] = 1.0f;
+        if (node->pack != PACK_NONE) {
+            mask &= ~((1u << ANIM_X) | (1u << ANIM_Y));
+        }
+    } else if (node->drawer == DRAWER_VERTICAL) {
+        t[ANIM_X] = (float)node->rx;
+        t[ANIM_Y] = (float)node->ry;
+        t[ANIM_W] = (float)node->open_w;
+        t[ANIM_H] = (float)(open ? node->open_h : node->closed_h);
+        t[ANIM_OPACITY] = 1.0f;
+        if (node->pack != PACK_NONE) {
+            mask &= ~((1u << ANIM_X) | (1u << ANIM_Y));
+        }
+    } else {
+        t[ANIM_X] = (float)node->rx;
+        t[ANIM_Y] = (float)node->ry;
+        t[ANIM_W] = (float)node->rw;
+        t[ANIM_H] = (float)node->rh;
+        t[ANIM_OPACITY] = open ? 1.0f : 0.0f;
+        mask = (1u << ANIM_OPACITY);
+    }
+
+    node->geom_anim.duration = node->geom_duration;
+    node->geom_anim.easing = node->geom_easing;
+    anim_begin(&node->geom_anim, t, mask, now_ms());
+
+    if (!node->geom_anim.active) {
+        apply_geom_values(node);
+        if (node->closing) {
+            node->visible = 0;
+            node->closing = 0;
+        }
+    }
+
+    scene_layout_full(shell, output);
+    scene_mark_dirty(output, node);
+}
+
+void scene_toggle(struct shell *shell, struct output *output, struct node *node) {
+    scene_set_open(shell, output, node, !node->open);
+}
+
+void scene_anim_tick(struct shell *shell, int64_t now) {
+    for (int oi = 0; oi < shell->output_count; oi++) {
+        struct output *output = &shell->outputs[oi];
+        int geom_changed = 0;
+
+        for (int i = 0; i < output->node_count; i++) {
+            struct node *n = &output->nodes[i];
+
+            if (n->style_dirty) {
+                scene_sync_style_anim(shell, output, n, now);
+            }
+
+            if (anim_advance(&n->style_anim, now)) {
+                if (n->reserve) {
+                    output->reserve_dirty = true;
+                } else {
+                    output->dirty = true;
+                }
+            }
+
+            if (anim_advance(&n->geom_anim, now)) {
+                apply_geom_values(n);
+                geom_changed = 1;
+
+                if (getenv("VULT_DEBUG") && n->popup) {
+                    fprintf(stderr, "live %s open=%d x=%d y=%d w=%d h=%d\n",
+                            n->name, n->open, n->rx, n->ry, n->rw, n->rh);
+                }
+
+                if (n->reserve) {
+                    output->reserve_dirty = true;
+                    output->reserve_region_dirty = true;
+                } else {
+                    output->dirty = true;
+                    output->region_dirty = true;
+                }
+
+                if (!n->geom_anim.active && n->closing) {
+                    n->visible = 0;
+                    n->closing = 0;
+                }
+            }
+
+            if (anim_advance(&n->frac_anim, now)) {
+                if (n->reserve) {
+                    output->reserve_dirty = true;
+                } else {
+                    output->dirty = true;
+                }
+            }
+
+            if (anim_advance(&n->fade_anim, now)) {
+                if (n->reserve) {
+                    output->reserve_dirty = true;
+                } else {
+                    output->dirty = true;
+                }
+            }
+        }
+
+        if (geom_changed) {
+            scene_layout_full(shell, output);
+        }
+    }
+
+    struct tooltip *tt = &shell->tooltip;
+
+    if (tt->active && tt->output) {
+        if (!tt->visible) {
+            int64_t show_at = tt->hover_start + shell->tooltip_def.delay;
+            if (now >= show_at) {
+                struct output *o = tt->output;
+                double s = o->fscale > 0.0 ? o->fscale : 1.0;
+                int32_t size_px = (int32_t)(shell->tooltip_def.size * s + 0.5);
+                size_px = clamp_i32_range(size_px, 1, 4096);
+
+                int32_t asc = 0;
+                int32_t desc = 0;
+                int32_t wpx = render_measure_text(shell, shell->tooltip_def.font, size_px, tt->text, &asc, &desc);
+
+                tt->width = (int32_t)((double)wpx / s + 0.5) + shell->tooltip_def.padding * 2;
+                tt->height = (int32_t)((double)(asc - desc) / s + 0.5) + shell->tooltip_def.padding * 2;
+                tt->asc = (int32_t)((double)asc / s + 0.5);
+
+                if (shell->tooltip_def.max_width > 0 && tt->width > shell->tooltip_def.max_width) {
+                    tt->width = shell->tooltip_def.max_width;
+                }
+
+                tt->x = shell->pointer_x + shell->tooltip_def.offset_x;
+                tt->y = shell->pointer_y + shell->tooltip_def.offset_y;
+
+                int32_t sw = o->width > 0 ? o->width : 1;
+                int32_t sh = o->height > 0 ? o->height : 1;
+                clamp_popup_rect(&tt->x, &tt->y, &tt->width, &tt->height, sw, sh);
+
+                tt->visible = 1;
+                o->dirty = true;
+            }
+        }
+    } else if (tt->visible) {
+        tt->visible = 0;
+        if (tt->output) {
+            tt->output->dirty = true;
+        }
+    }
+}
+
+int scene_anim_active(struct shell *shell) {
+    for (int i = 0; i < shell->output_count; i++) {
+        for (int k = 0; k < shell->outputs[i].node_count; k++) {
+            struct node *n = &shell->outputs[i].nodes[k];
+            if (n->style_anim.active || n->geom_anim.active || n->frac_anim.active || n->fade_anim.active) {
+                return 1;
+            }
+        }
+    }
+
+    return 0;
+}
+
+int scene_next_timeout(struct shell *shell, int64_t now) {
+    int timeout = -1;
+
+    for (int i = 0; i < shell->output_count; i++) {
+        for (int k = 0; k < shell->outputs[i].node_count; k++) {
+            struct node *n = &shell->outputs[i].nodes[k];
+
+            if (n->style_anim.active) {
+                int64_t rem = (int64_t)n->style_anim.duration - (now - n->style_anim.start);
+                if (rem < 0) {
+                    rem = 0;
+                }
+                if (timeout < 0 || rem < timeout) {
+                    timeout = (int)rem;
+                }
+            }
+
+            if (n->geom_anim.active) {
+                int64_t rem = (int64_t)n->geom_anim.duration - (now - n->geom_anim.start);
+                if (rem < 0) {
+                    rem = 0;
+                }
+                if (timeout < 0 || rem < timeout) {
+                    timeout = (int)rem;
+                }
+            }
+
+            if (n->frac_anim.active) {
+                int64_t rem = (int64_t)n->frac_anim.duration - (now - n->frac_anim.start);
+                if (rem < 0) {
+                    rem = 0;
+                }
+                if (timeout < 0 || rem < timeout) {
+                    timeout = (int)rem;
+                }
+            }
+
+            if (n->fade_anim.active) {
+                int64_t rem = (int64_t)n->fade_anim.duration - (now - n->fade_anim.start);
+                if (rem < 0) {
+                    rem = 0;
+                }
+                if (timeout < 0 || rem < timeout) {
+                    timeout = (int)rem;
+                }
+            }
+        }
+    }
+
+    struct tooltip *tt = &shell->tooltip;
+    if (tt->active && !tt->visible) {
+        int64_t rem = tt->hover_start + shell->tooltip_def.delay - now;
+        if (rem < 0) {
+            rem = 0;
+        }
+        if (timeout < 0 || rem < timeout) {
+            timeout = (int)rem;
+        }
+    }
+
+    return timeout;
+}
+
+void scene_scroll(struct shell *shell, struct output *output, struct node *node,
+                  uint32_t axis, wl_fixed_t value) {
+    if (!shell->lua || node->scroll_ref == LUA_NOREF) {
+        return;
+    }
+
+    lua_rawgeti(shell->lua, LUA_REGISTRYINDEX, node->scroll_ref);
+    lua_pushstring(shell->lua, output->name);
+    lua_pushstring(shell->lua, node->name);
+    lua_pushinteger(shell->lua, (lua_Integer)axis);
+    lua_pushnumber(shell->lua, wl_fixed_to_double(value));
+
+    if (lua_pcall(shell->lua, 4, 0, 0) != LUA_OK) {
+        fprintf(stderr, "vult-overlay: scroll: %s\n", lua_tostring(shell->lua, -1));
+        lua_pop(shell->lua, 1);
+    }
+}

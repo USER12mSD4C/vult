@@ -1,0 +1,38 @@
+CC = gcc
+CFLAGS = -Wall -Wextra -O2 -I. -Iprotocols $(shell pkg-config --cflags wayland-client wayland-egl egl glesv2 lua5.4 freetype2 fontconfig)
+LDFLAGS = $(shell pkg-config --libs wayland-client wayland-egl egl glesv2 lua5.4 freetype2 fontconfig)
+
+SRCS = $(wildcard *.c) protocols/wlr-layer-shell-unstable-v1-protocol.c protocols/xdg-output-unstable-v1-protocol.c protocols/xdg-shell-protocol.c protocols/viewporter-protocol.c protocols/fractional-scale-v1-protocol.c
+OBJS = $(SRCS:.c=.o)
+
+%.o: %.c
+    $(CC) $(CFLAGS) -c -o $@ $<
+eoc
+
+vult: $(OBJS)
+    $(CC) -o $@ $^ $(LDFLAGS)
+eoc
+
+build:
+    sh gen-protocols.sh
+    call vult
+eoc
+
+install:
+    sudo install -Dm755 vult /usr/local/bin/vult
+eoc
+
+uninstall:
+    sudo rm -f /usr/local/bin/vult
+eoc
+
+update:
+    call clean
+    call build
+    call install
+eoc
+
+clean:
+    rm -f *.o vult
+    rm -rf protocols
+eoc
