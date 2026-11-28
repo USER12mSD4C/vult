@@ -9,6 +9,9 @@
 #include "protocols/viewporter-client-protocol.h"
 #include "protocols/fractional-scale-v1-client-protocol.h"
 
+static void destroy_reserve_surface(struct output *output);
+static void output_release_resources(struct output *output);
+
 static void copy_str(char *dst, const char *src, size_t size) {
     if (size == 0) {
         return;
@@ -61,9 +64,9 @@ static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *su
             if (output->viewport) {
                 wp_viewport_set_destination(output->viewport, width, height);
             }
-            scene_instantiate(shell, output);
+            scene_instantiate(shell, output, 1);
             output->region_dirty = true;
-            if (getenv("VULT_DEBUG")) {
+            if (shell->debug) {
                 fprintf(stderr, "overlay out=%s scale=%d fscale=%.4f w=%d h=%d\n",
                         output->name, output->scale, output->fscale,
                         output->width, output->height);
@@ -91,14 +94,15 @@ static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *su
         wp_viewport_set_destination(output->viewport, width, height);
     }
 
-    scene_instantiate(shell, output);
+    scene_instantiate(shell, output, 1);
     output->region_dirty = true;
 }
 
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
     (void)surface;
     struct output *output = data;
-    output->shell->running = 0;
+    output->configured = false;
+    output->dirty = false;
 }
 
 static const struct zwlr_layer_surface_v1_listener layer_surface_listener = {
@@ -306,9 +310,7 @@ static void frac_preferred_scale(void *data, struct wp_fractional_scale_v1 *fs, 
 
     wl_egl_window_resize(output->egl_window, pw, ph, 0, 0);
     wp_viewport_set_destination(output->viewport, output->width, output->height);
-    scene_layout(output->shell, output);
-    output->region_dirty = true;
-    output->dirty = true;
+    scene_scale_changed(output->shell, output);
 }
 
 static const struct wp_fractional_scale_v1_listener frac_listener = {
@@ -446,13 +448,33 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
         shell->seat = wl_registry_bind(registry, name, &wl_seat_interface, bind_version);
         wl_seat_add_listener(shell->seat, &seat_listener, shell);
     } else if (strcmp(interface, wl_output_interface.name) == 0) {
-        if (shell->output_count < MAX_OUTPUTS) {
-            struct output *output = &shell->outputs[shell->output_count++];
-            output->shell = shell;
-            bind_version = version < 3 ? version : 3;
-            output->wl_output = wl_registry_bind(registry, name, &wl_output_interface, bind_version);
-            wl_output_add_listener(output->wl_output, &output_listener, output);
+        if (shell->output_count >= MAX_OUTPUTS) {
+            return;
         }
+        if (shell->output_count == shell->output_capacity) {
+            int cap = shell->output_capacity > 0 ? shell->output_capacity * 2 : 2;
+            struct output *p = realloc(shell->outputs, (size_t)cap * sizeof(*p));
+            if (!p) {
+                return;
+            }
+            memset(p + shell->output_capacity, 0,
+                   (size_t)(cap - shell->output_capacity) * sizeof(*p));
+            shell->outputs = p;
+            shell->output_capacity = cap;
+            shell->pointer_output = NULL;
+            shell->hover_node = NULL;
+            shell->hover_output = NULL;
+            shell->press_node = NULL;
+            shell->press_output = NULL;
+            shell->tooltip.output = NULL;
+        }
+        struct output *output = &shell->outputs[shell->output_count++];
+        memset(output, 0, sizeof(*output));
+        output->shell = shell;
+        output->registry_name = name;
+        bind_version = version < 3 ? version : 3;
+        output->wl_output = wl_registry_bind(registry, name, &wl_output_interface, bind_version);
+        wl_output_add_listener(output->wl_output, &output_listener, output);
     } else if (strcmp(interface, wp_viewporter_interface.name) == 0) {
         shell->viewporter = wl_registry_bind(registry, name, &wp_viewporter_interface, 1);
     } else if (strcmp(interface, wp_fractional_scale_manager_v1_interface.name) == 0) {
@@ -460,16 +482,104 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
     }
 }
 
+static void output_release_resources(struct output *output) {
+    struct shell *shell = output->shell;
+
+    if (output->egl_surface != EGL_NO_SURFACE) {
+        eglDestroySurface(shell->egl_display, output->egl_surface);
+        output->egl_surface = EGL_NO_SURFACE;
+    }
+    if (output->egl_window) {
+        wl_egl_window_destroy(output->egl_window);
+        output->egl_window = NULL;
+    }
+    destroy_reserve_surface(output);
+    if (output->layer_surface) {
+        zwlr_layer_surface_v1_destroy(output->layer_surface);
+        output->layer_surface = NULL;
+    }
+    if (output->frac_scale) {
+        wp_fractional_scale_v1_destroy(output->frac_scale);
+        output->frac_scale = NULL;
+    }
+    if (output->viewport) {
+        wp_viewport_destroy(output->viewport);
+        output->viewport = NULL;
+    }
+    if (output->xdg_output) {
+        zxdg_output_v1_destroy(output->xdg_output);
+        output->xdg_output = NULL;
+    }
+    if (output->surface) {
+        wl_surface_destroy(output->surface);
+        output->surface = NULL;
+    }
+    if (output->wl_output) {
+        wl_output_destroy(output->wl_output);
+        output->wl_output = NULL;
+    }
+    output->configured = false;
+    output->dirty = false;
+}
+
+static void remove_output(struct shell *shell, uint32_t name) {
+    int idx = -1;
+    for (int i = 0; i < shell->output_count; i++) {
+        if (shell->outputs[i].registry_name == name) {
+            idx = i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        return;
+    }
+
+    struct output *output = &shell->outputs[idx];
+    sources_output_removed(shell, idx);
+
+    for (int i = 0; i < output->node_count; i++) {
+        if (output->nodes[i].tex >= 0) {
+            texture_release(shell, output->nodes[i].tex);
+        }
+        free(output->nodes[i].cmd);
+    }
+    free(output->nodes);
+    output->nodes = NULL;
+    output->node_count = 0;
+    output->node_capacity = 0;
+
+    output_release_resources(output);
+
+    shell->pointer_output = NULL;
+    shell->pointer_reserve = 0;
+    shell->hover_node = NULL;
+    shell->hover_output = NULL;
+    shell->press_node = NULL;
+    shell->press_output = NULL;
+    shell->tooltip.active = 0;
+    shell->tooltip.visible = 0;
+    shell->tooltip.output = NULL;
+
+    if (idx + 1 < shell->output_count) {
+        memmove(&shell->outputs[idx], &shell->outputs[idx + 1],
+                (size_t)(shell->output_count - idx - 1) * sizeof(*shell->outputs));
+    }
+    shell->output_count--;
+    memset(&shell->outputs[shell->output_count], 0, sizeof(*shell->outputs));
+}
+
 static void registry_global_remove(void *data, struct wl_registry *registry, uint32_t name) {
-    (void)data;
     (void)registry;
-    (void)name;
+    struct shell *shell = data;
+    remove_output(shell, name);
 }
 
 static const struct wl_registry_listener registry_listener = {
     .global = registry_global,
     .global_remove = registry_global_remove,
 };
+
+void wl_update_exclusive_zone(struct output *output);
 
 static void reserve_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                               uint32_t serial, uint32_t width, uint32_t height);
@@ -529,7 +639,6 @@ static int32_t reserve_zone_for_spec(struct shell *shell, struct output *output)
 static void create_overlay_surface(struct output *output) {
     struct shell *shell = output->shell;
     struct wl_region *input_region;
-    int32_t zone = reserve_zone_for_spec(shell, output);
 
     output->surface = wl_compositor_create_surface(shell->compositor);
     output->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
@@ -579,31 +688,8 @@ static void create_overlay_surface(struct output *output) {
     zwlr_layer_surface_v1_add_listener(output->layer_surface, &layer_surface_listener, output);
     wl_surface_commit(output->surface);
 
-    if (zone > 0) {
-        int sc = output->scale > 0 ? output->scale : 1;
-        output->reserve_surface = wl_compositor_create_surface(shell->compositor);
-        output->reserve_layer = zwlr_layer_shell_v1_get_layer_surface(
-            shell->layer_shell, output->reserve_surface, output->wl_output,
-            ZWLR_LAYER_SHELL_V1_LAYER_TOP, "vult-reserve");
-
-        zwlr_layer_surface_v1_set_size(output->reserve_layer, 0, (uint32_t)zone);
-        zwlr_layer_surface_v1_set_anchor(output->reserve_layer,
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
-            ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
-        zwlr_layer_surface_v1_set_exclusive_zone(output->reserve_layer, zone);
-        zwlr_layer_surface_v1_set_keyboard_interactivity(output->reserve_layer,
-            ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-
-        struct wl_region *ri = wl_compositor_create_region(shell->compositor);
-        wl_surface_set_input_region(output->reserve_surface, ri);
-        wl_region_destroy(ri);
-
-        wl_surface_set_buffer_scale(output->reserve_surface, sc);
-
-        zwlr_layer_surface_v1_add_listener(output->reserve_layer, &reserve_listener, output);
-        wl_surface_commit(output->reserve_surface);
-    }
+    /* The reserve surface may be created later when the config reloads. */
+    wl_update_exclusive_zone(output);
 }
 
 static void reserve_configure(void *data, struct zwlr_layer_surface_v1 *surface,
@@ -635,9 +721,9 @@ static void reserve_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     if (output->reserve_egl_window) {
         if (resized) {
             wl_egl_window_resize(output->reserve_egl_window, pw, ph, 0, 0);
-            scene_instantiate(shell, output);
+            scene_instantiate(shell, output, 1);
             output->reserve_region_dirty = true;
-            if (getenv("VULT_DEBUG")) {
+            if (shell->debug) {
                 fprintf(stderr, "reserve out=%s scale=%d rw=%d rh=%d\n",
                         output->name, output->scale,
                         output->reserve_width, output->reserve_height);
@@ -661,13 +747,76 @@ static void reserve_configure(void *data, struct zwlr_layer_surface_v1 *surface,
         return;
     }
 
-    scene_instantiate(shell, output);
+    scene_instantiate(shell, output, 1);
     output->reserve_region_dirty = true;
 }
 
 static void reserve_closed(void *data, struct zwlr_layer_surface_v1 *surface) {
-    (void)data;
     (void)surface;
+    struct output *output = data;
+    /* The compositor tore this surface down (e.g. output unplugged). Drop the
+       stale proxies so a later zone update can recreate it cleanly. */
+    destroy_reserve_surface(output);
+}
+
+static void destroy_reserve_surface(struct output *output) {
+    struct shell *shell = output->shell;
+
+    if (output->reserve_egl_surface != EGL_NO_SURFACE) {
+        eglDestroySurface(shell->egl_display, output->reserve_egl_surface);
+        output->reserve_egl_surface = EGL_NO_SURFACE;
+    }
+    if (output->reserve_egl_window) {
+        wl_egl_window_destroy(output->reserve_egl_window);
+        output->reserve_egl_window = NULL;
+    }
+    if (output->reserve_layer) {
+        zwlr_layer_surface_v1_destroy(output->reserve_layer);
+        output->reserve_layer = NULL;
+    }
+    if (output->reserve_surface) {
+        wl_surface_destroy(output->reserve_surface);
+        output->reserve_surface = NULL;
+    }
+
+    output->reserve_width = 0;
+    output->reserve_height = 0;
+    output->reserve_configured = false;
+    output->reserve_dirty = false;
+    output->reserve_region_dirty = false;
+}
+
+static void ensure_reserve_surface(struct output *output, int32_t zone) {
+    struct shell *shell = output->shell;
+
+    if (output->reserve_layer) {
+        return;
+    }
+
+    int sc = output->scale > 0 ? output->scale : 1;
+    output->reserve_surface = wl_compositor_create_surface(shell->compositor);
+    output->reserve_layer = zwlr_layer_shell_v1_get_layer_surface(
+        shell->layer_shell, output->reserve_surface, output->wl_output,
+        ZWLR_LAYER_SHELL_V1_LAYER_TOP, "vult-reserve");
+
+    /* Anchor is TOP|LEFT|RIGHT only, so a zero height is invalid. Set the
+       size before the first commit, otherwise compositors such as Hyprland
+       kill the surface with "y == 0 but anchor doesn't have top and bottom". */
+    zwlr_layer_surface_v1_set_size(output->reserve_layer, 0, (uint32_t)zone);
+    zwlr_layer_surface_v1_set_anchor(output->reserve_layer,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(output->reserve_layer,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+
+    struct wl_region *ri = wl_compositor_create_region(shell->compositor);
+    wl_surface_set_input_region(output->reserve_surface, ri);
+    wl_region_destroy(ri);
+
+    wl_surface_set_buffer_scale(output->reserve_surface, sc);
+    zwlr_layer_surface_v1_add_listener(output->reserve_layer, &reserve_listener, output);
+    wl_surface_commit(output->reserve_surface);
 }
 
 void wl_update_exclusive_zone(struct output *output) {
@@ -676,13 +825,11 @@ void wl_update_exclusive_zone(struct output *output) {
     output->exclusive_zone = zone;
 
     if (zone <= 0) {
+        destroy_reserve_surface(output);
         return;
     }
 
-    if (!output->reserve_layer) {
-        return;
-    }
-
+    ensure_reserve_surface(output, zone);
     zwlr_layer_surface_v1_set_size(output->reserve_layer, 0, (uint32_t)zone);
     zwlr_layer_surface_v1_set_exclusive_zone(output->reserve_layer, zone);
     wl_surface_commit(output->reserve_surface);
@@ -836,57 +983,12 @@ void wl_cleanup(struct shell *shell) {
     }
 
     for (int i = 0; i < shell->output_count; i++) {
-        struct output *output = &shell->outputs[i];
-
-        if (output->egl_surface != EGL_NO_SURFACE) {
-            eglDestroySurface(shell->egl_display, output->egl_surface);
-            output->egl_surface = EGL_NO_SURFACE;
-        }
-        if (output->egl_window) {
-            wl_egl_window_destroy(output->egl_window);
-            output->egl_window = NULL;
-        }
-        if (output->reserve_egl_surface != EGL_NO_SURFACE) {
-            eglDestroySurface(shell->egl_display, output->reserve_egl_surface);
-            output->reserve_egl_surface = EGL_NO_SURFACE;
-        }
-        if (output->reserve_egl_window) {
-            wl_egl_window_destroy(output->reserve_egl_window);
-            output->reserve_egl_window = NULL;
-        }
-        if (output->layer_surface) {
-            zwlr_layer_surface_v1_destroy(output->layer_surface);
-            output->layer_surface = NULL;
-        }
-        if (output->reserve_layer) {
-            zwlr_layer_surface_v1_destroy(output->reserve_layer);
-            output->reserve_layer = NULL;
-        }
-        if (output->reserve_surface) {
-            wl_surface_destroy(output->reserve_surface);
-            output->reserve_surface = NULL;
-        }
-        if (output->frac_scale) {
-            wp_fractional_scale_v1_destroy(output->frac_scale);
-            output->frac_scale = NULL;
-        }
-        if (output->viewport) {
-            wp_viewport_destroy(output->viewport);
-            output->viewport = NULL;
-        }
-        if (output->xdg_output) {
-            zxdg_output_v1_destroy(output->xdg_output);
-            output->xdg_output = NULL;
-        }
-        if (output->surface) {
-            wl_surface_destroy(output->surface);
-            output->surface = NULL;
-        }
-        if (output->wl_output) {
-            wl_output_destroy(output->wl_output);
-            output->wl_output = NULL;
-        }
+        output_release_resources(&shell->outputs[i]);
     }
+    free(shell->outputs);
+    shell->outputs = NULL;
+    shell->output_count = 0;
+    shell->output_capacity = 0;
 
     if (shell->layer_shell) {
         zwlr_layer_shell_v1_destroy(shell->layer_shell);

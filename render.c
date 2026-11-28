@@ -283,7 +283,7 @@ int texture_acquire(struct shell *shell, const char *path) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenerateMipmap(GL_TEXTURE_2D);
 
-    if (getenv("VULT_DEBUG")) {
+    if (shell->debug) {
         fprintf(stderr, "art %s %dx%d\n", path, w, h);
     }
 
@@ -1070,10 +1070,8 @@ static int draw_pass(struct output *output, EGLSurface surf, int lw, int lh,
     if (icount > 0) {
         glUseProgram(shell->shader_program);
 
-        GLint res_loc = glGetUniformLocation(shell->shader_program, "u_resolution");
-        glUniform2f(res_loc, (float)pw, (float)ph);
-        GLint tex_loc = glGetUniformLocation(shell->shader_program, "u_tex");
-        glUniform1i(tex_loc, 0);
+        glUniform2f(shell->u_resolution_loc, (float)pw, (float)ph);
+        glUniform1i(shell->u_tex_loc, 0);
 
         glBindBuffer(GL_ARRAY_BUFFER, shell->quad_vbo);
         glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
@@ -1209,6 +1207,9 @@ int render_init(struct shell *shell) {
 
     glDeleteShader(vs);
     glDeleteShader(fs);
+
+    shell->u_resolution_loc = glGetUniformLocation(shell->shader_program, "u_resolution");
+    shell->u_tex_loc = glGetUniformLocation(shell->shader_program, "u_tex");
 
     static const float quad[12] = {
         0.0f, 0.0f,

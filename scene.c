@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/inotify.h>
 #include <libgen.h>
 #include <time.h>
@@ -11,6 +12,104 @@
 
 static int32_t clamp_i32(int64_t v);
 static double clampd(double v, double lo, double hi);
+
+static char *dup_str(const char *s) {
+    return s ? strdup(s) : NULL;
+}
+
+static void refs_clear_node(lua_State *L, struct node_spec *n) {
+    if (!L) {
+        return;
+    }
+    if (n->click_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, n->click_ref);
+        n->click_ref = LUA_NOREF;
+    }
+    if (n->scroll_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, n->scroll_ref);
+        n->scroll_ref = LUA_NOREF;
+    }
+    if (n->style_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, n->style_ref);
+        n->style_ref = LUA_NOREF;
+    }
+    if (n->data_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, n->data_ref);
+        n->data_ref = LUA_NOREF;
+    }
+    if (n->hover_ref != LUA_NOREF) {
+        luaL_unref(L, LUA_REGISTRYINDEX, n->hover_ref);
+        n->hover_ref = LUA_NOREF;
+    }
+}
+
+static void node_spec_clear(lua_State *L, struct node_spec *n) {
+    refs_clear_node(L, n);
+    free(n->cmd);
+    n->cmd = NULL;
+}
+
+static void spec_set_free(lua_State *L, struct scene_spec *specs, int count) {
+    if (!specs) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        for (int j = 0; j < specs[i].count; j++) {
+            node_spec_clear(L, &specs[i].nodes[j]);
+        }
+        free(specs[i].nodes);
+    }
+    free(specs);
+}
+
+static int spec_set_reserve(struct scene_spec **specs, int *capacity, int need) {
+    if (need <= *capacity) {
+        return 0;
+    }
+    int cap = *capacity > 0 ? *capacity : 4;
+    while (cap < need) {
+        cap *= 2;
+    }
+    struct scene_spec *p = realloc(*specs, (size_t)cap * sizeof(*p));
+    if (!p) {
+        return -1;
+    }
+    memset(p + *capacity, 0, (size_t)(cap - *capacity) * sizeof(*p));
+    *specs = p;
+    *capacity = cap;
+    return 0;
+}
+
+static struct node_spec *spec_node_add(struct scene_spec *spec) {
+    if (spec->count >= spec->capacity) {
+        int cap = spec->capacity > 0 ? spec->capacity * 2 : 8;
+        if (cap > MAX_NODES) {
+            cap = MAX_NODES;
+        }
+        struct node_spec *p = realloc(spec->nodes, (size_t)cap * sizeof(*p));
+        if (!p) {
+            return NULL;
+        }
+        memset(p + spec->count, 0, (size_t)(cap - spec->count) * sizeof(*p));
+        spec->nodes = p;
+        spec->capacity = cap;
+    }
+    struct node_spec *n = &spec->nodes[spec->count];
+    memset(n, 0, sizeof(*n));
+    return n;
+}
+
+static void timeout_min(int *timeout, int64_t dt) {
+    if (dt < 0) {
+        dt = 0;
+    }
+    if (dt > INT32_MAX) {
+        dt = INT32_MAX;
+    }
+    if (*timeout < 0 || (int)dt < *timeout) {
+        *timeout = (int)dt;
+    }
+}
 
 static uint32_t parse_color(const char *s) {
     size_t len = strlen(s);
@@ -1351,18 +1450,19 @@ static int parse_node(lua_State *L, int idx, struct scene_spec *spec, struct nod
     }
     lua_pop(L, 1);
 
-    n->cmd[0] = '\0';
+    n->cmd = NULL;
     lua_getfield(L, idx, "exec");
     const char *ex = lua_tostring(L, -1);
-    if (ex) {
-        copy_str(n->cmd, ex, CMD_LEN);
+    if (ex && ex[0]) {
+        n->cmd = dup_str(ex);
     }
     lua_pop(L, 1);
 
     lua_getfield(L, idx, "stream");
     const char *sm = lua_tostring(L, -1);
-    if (sm) {
-        copy_str(n->cmd, sm, CMD_LEN);
+    if (sm && sm[0]) {
+        free(n->cmd);
+        n->cmd = dup_str(sm);
         n->is_stream = 1;
     }
     lua_pop(L, 1);
@@ -1569,7 +1669,7 @@ static int parse_node(lua_State *L, int idx, struct scene_spec *spec, struct nod
     return 0;
 }
 
-static int parse_outputs(lua_State *L, struct scene_spec *specs, int *count) {
+static int parse_outputs(lua_State *L, struct scene_spec **specs, int *count, int *capacity) {
     lua_getfield(L, -1, "outputs");
     if (lua_isnil(L, -1)) {
         lua_pop(L, 1);
@@ -1583,17 +1683,16 @@ static int parse_outputs(lua_State *L, struct scene_spec *specs, int *count) {
             continue;
         }
 
-        if (*count >= MAX_SPECS) {
+        if (*count >= MAX_SPECS || spec_set_reserve(specs, capacity, *count + 1) < 0) {
             lua_pop(L, 1);
             break;
         }
 
-        struct scene_spec *spec = &specs[*count];
+        struct scene_spec *spec = &(*specs)[*count];
         memset(spec, 0, sizeof(*spec));
         copy_str(spec->key, lua_tostring(L, -2), NAME_LEN);
-        spec->count = 0;
-
         spec->exclusive_zone = -2;
+
         lua_getfield(L, -1, "exclusive_zone");
         if (lua_isnumber(L, -1)) {
             spec->exclusive_zone = clamp_i32((int64_t)lua_tointeger(L, -1));
@@ -1615,10 +1714,18 @@ static int parse_outputs(lua_State *L, struct scene_spec *specs, int *count) {
             for (int i = 1; i <= n && spec->count < MAX_NODES; i++) {
                 lua_rawgeti(L, -1, i);
                 if (lua_istable(L, -1)) {
-                    if (parse_node(L, -1, spec, &spec->nodes[spec->count]) == 0) {
+                    struct node_spec *ns = spec_node_add(spec);
+                    if (!ns) {
+                        lua_pop(L, 2);
+                        (*count)++; /* let caller free the partial spec */
+                        return -1;
+                    }
+                    if (parse_node(L, -1, spec, ns) == 0) {
                         spec->count++;
                     } else {
+                        node_spec_clear(L, ns);
                         lua_pop(L, 2);
+                        (*count)++; /* let caller free the partial spec */
                         return -1;
                     }
                 }
@@ -1633,37 +1740,6 @@ static int parse_outputs(lua_State *L, struct scene_spec *specs, int *count) {
 
     lua_pop(L, 1);
     return 0;
-}
-
-static void unref_specs(lua_State *L, struct scene_spec *specs, int count) {
-    if (!L) {
-        return;
-    }
-
-    for (int i = 0; i < count; i++) {
-        for (int j = 0; j < specs[i].count; j++) {
-            if (specs[i].nodes[j].click_ref != LUA_NOREF) {
-                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].click_ref);
-                specs[i].nodes[j].click_ref = LUA_NOREF;
-            }
-            if (specs[i].nodes[j].scroll_ref != LUA_NOREF) {
-                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].scroll_ref);
-                specs[i].nodes[j].scroll_ref = LUA_NOREF;
-            }
-            if (specs[i].nodes[j].style_ref != LUA_NOREF) {
-                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].style_ref);
-                specs[i].nodes[j].style_ref = LUA_NOREF;
-            }
-            if (specs[i].nodes[j].data_ref != LUA_NOREF) {
-                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].data_ref);
-                specs[i].nodes[j].data_ref = LUA_NOREF;
-            }
-            if (specs[i].nodes[j].hover_ref != LUA_NOREF) {
-                luaL_unref(L, LUA_REGISTRYINDEX, specs[i].nodes[j].hover_ref);
-                specs[i].nodes[j].hover_ref = LUA_NOREF;
-            }
-        }
-    }
 }
 
 int scene_init(struct shell *shell) {
@@ -1733,13 +1809,32 @@ static int api_exec(lua_State *L) {
         return 0;
     }
 
+    char *owned = dup_str(cmd);
     pid_t pid = fork();
 
     if (pid == 0) {
-        execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+        setsid();
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > STDERR_FILENO) {
+                close(devnull);
+            }
+        }
+        long maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 0 || maxfd > 65536) {
+            maxfd = 4096;
+        }
+        for (int fd = 3; fd < (int)maxfd; fd++) {
+            close(fd);
+        }
+        execl("/bin/sh", "sh", "-c", owned, (char *)NULL);
         _exit(127);
     }
 
+    free(owned);
     return 0;
 }
 
@@ -1766,11 +1861,12 @@ static int api_set_stream(lua_State *L) {
     struct node *n = out && nn ? api_find_node(out, nn, &o) : NULL;
 
     if (n && cmd && o) {
-        copy_str(n->cmd, cmd, CMD_LEN);
+        free(n->cmd);
+        n->cmd = dup_str(cmd);
         n->is_stream = 1;
         n->interval = 0;
         sources_sync_output(g_api_shell, o);
-        o->dirty = true;
+        scene_mark_dirty(o, n);
     }
 
     return 0;
@@ -1869,23 +1965,20 @@ int scene_load(struct shell *shell) {
         return -1;
     }
 
-    tooltip_defaults(&shell->tooltip_def);
+    struct tooltip_spec tooltip = shell->tooltip_def;
+    tooltip_defaults(&tooltip);
     lua_getfield(L, -1, "tooltip");
     if (lua_istable(L, -1)) {
-        parse_tooltip_spec(L, -1, &shell->tooltip_def);
+        parse_tooltip_spec(L, -1, &tooltip);
     }
     lua_pop(L, 1);
 
-    struct scene_spec *specs = calloc((size_t)MAX_SPECS, sizeof(*specs));
-    if (!specs) {
-        lua_close(L);
-        return -1;
-    }
-
+    struct scene_spec *specs = NULL;
     int count = 0;
+    int capacity = 0;
 
-    if (parse_outputs(L, specs, &count) < 0) {
-        free(specs);
+    if (parse_outputs(L, &specs, &count, &capacity) < 0) {
+        spec_set_free(L, specs, count);
         lua_close(L);
         return -1;
     }
@@ -1900,23 +1993,23 @@ int scene_load(struct shell *shell) {
     shell->tooltip.visible = 0;
     shell->tooltip.output = NULL;
 
-    unref_specs(shell->lua, shell->specs, shell->spec_count);
+    spec_set_free(shell->lua, shell->specs, shell->spec_count);
     if (shell->lua) {
         lua_close(shell->lua);
     }
 
-    memcpy(shell->specs, specs, sizeof(*specs) * (size_t)count);
+    shell->specs = specs;
     shell->spec_count = count;
+    shell->spec_capacity = capacity;
+    shell->tooltip_def = tooltip;
     shell->lua = L;
-
-    free(specs);
 
     texture_clear(shell);
 
     for (int i = 0; i < shell->output_count; i++) {
         struct output *o = &shell->outputs[i];
         if (o->configured) {
-            scene_instantiate(shell, o);
+            scene_instantiate(shell, o, 0);
             wl_update_exclusive_zone(o);
             o->region_dirty = true;
             if (o->reserve_configured) {
@@ -1931,12 +2024,101 @@ int scene_load(struct shell *shell) {
 
 void style_to_floats(const struct style *st, float *out);
 
-void scene_instantiate(struct shell *shell, struct output *output) {
+struct saved_node {
+    char name[NAME_LEN];
+    char text[TEXT_LEN];
+    char image[IMAGE_LEN];
+    char *cmd;
+    float fraction;
+    int open;
+    int is_stream;
+    int32_t interval;
+};
+
+static struct saved_node *save_runtime(struct output *output, int *count) {
+    *count = output->node_count;
+    if (*count <= 0) {
+        return NULL;
+    }
+
+    struct saved_node *saved = calloc((size_t)*count, sizeof(*saved));
+    if (!saved) {
+        *count = 0;
+        return NULL;
+    }
+
+    for (int i = 0; i < *count; i++) {
+        struct node *n = &output->nodes[i];
+        copy_str(saved[i].name, n->name, NAME_LEN);
+        copy_str(saved[i].text, n->text, TEXT_LEN);
+        copy_str(saved[i].image, n->image, IMAGE_LEN);
+        saved[i].cmd = dup_str(n->cmd);
+        saved[i].fraction = n->fraction;
+        saved[i].open = n->open;
+        saved[i].is_stream = n->is_stream;
+        saved[i].interval = n->interval;
+    }
+
+    return saved;
+}
+
+static void restore_runtime(struct shell *shell, struct output *output,
+                            const struct saved_node *saved, int count) {
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+
+        for (int k = 0; k < count; k++) {
+            const struct saved_node *s = &saved[k];
+            if (strcmp(s->name, n->name) != 0) {
+                continue;
+            }
+
+            copy_str(n->text, s->text, TEXT_LEN);
+            n->measure_dirty = 1;
+            free(n->cmd);
+            n->cmd = dup_str(s->cmd);
+            n->is_stream = s->is_stream;
+            n->interval = s->interval;
+            n->open = s->open;
+            n->fraction = s->fraction;
+            n->visible = s->open || (n->popup == 0 && n->drawer == DRAWER_NONE);
+
+            if (s->image[0] && strcmp(s->image, n->image) != 0) {
+                if (n->tex >= 0) {
+                    texture_release(shell, n->tex);
+                }
+                copy_str(n->image, s->image, IMAGE_LEN);
+                n->tex = texture_acquire(shell, n->image);
+            }
+            break;
+        }
+    }
+}
+
+static void free_saved(struct saved_node *saved, int count) {
+    if (!saved) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        free(saved[i].cmd);
+    }
+    free(saved);
+}
+
+void scene_instantiate(struct shell *shell, struct output *output, int preserve) {
+    int saved_count = 0;
+    struct saved_node *saved = preserve ? save_runtime(output, &saved_count) : NULL;
+
     for (int i = 0; i < output->node_count; i++) {
         if (output->nodes[i].tex >= 0) {
             texture_release(shell, output->nodes[i].tex);
         }
+        free(output->nodes[i].cmd);
     }
+    free(output->nodes);
+    output->nodes = NULL;
+    output->node_count = 0;
+    output->node_capacity = 0;
 
     struct scene_spec *spec = NULL;
     struct scene_spec *fallback = NULL;
@@ -1955,7 +2137,6 @@ void scene_instantiate(struct shell *shell, struct output *output) {
         spec = fallback;
     }
 
-    output->node_count = 0;
     shell->hover_node = NULL;
     shell->hover_output = NULL;
     shell->press_node = NULL;
@@ -1965,13 +2146,22 @@ void scene_instantiate(struct shell *shell, struct output *output) {
     shell->tooltip.output = NULL;
 
     if (!spec) {
+        free_saved(saved, saved_count);
         output->dirty = true;
         return;
     }
 
-    for (int i = 0; i < spec->count && output->node_count < MAX_NODES; i++) {
+    output->nodes = calloc((size_t)spec->count, sizeof(*output->nodes));
+    if (!output->nodes && spec->count > 0) {
+        free_saved(saved, saved_count);
+        output->dirty = true;
+        return;
+    }
+    output->node_capacity = spec->count;
+
+    for (int i = 0; i < spec->count; i++) {
         struct node_spec *sn = &spec->nodes[i];
-        struct node *n = &output->nodes[output->node_count];
+        struct node *n = &output->nodes[i];
 
         memset(n, 0, sizeof(*n));
 
@@ -1995,19 +2185,15 @@ void scene_instantiate(struct shell *shell, struct output *output) {
         n->data_ref = sn->data_ref;
         n->hover_ref = sn->hover_ref;
         n->tex = -1;
-        n->art_track[0] = '\0';
-        n->art_best_w = 0;
-        n->art_best_h = 0;
         copy_str(n->image, sn->image, IMAGE_LEN);
         copy_str(n->tooltip, sn->tooltip, TEXT_LEN);
-        n->hover_start = 0;
         n->state = STATE_BASE;
         copy_str(n->text, sn->text, TEXT_LEN);
         copy_str(n->font, sn->font, FONT_LEN);
         n->font_size = sn->font_size;
         n->align_h = sn->align_h;
         n->align_v = sn->align_v;
-        copy_str(n->cmd, sn->cmd, CMD_LEN);
+        n->cmd = dup_str(sn->cmd);
         n->interval = sn->interval;
         n->is_stream = sn->is_stream;
         n->pack = sn->pack;
@@ -2040,10 +2226,8 @@ void scene_instantiate(struct shell *shell, struct output *output) {
         n->measure_dirty = 1;
         n->visible = 1;
         n->eff_alpha = 1.0f;
-        n->closing = 0;
-        n->style_dirty = 0;
 
-        if (sn->parent >= 0 && sn->parent < output->node_count) {
+        if (sn->parent >= 0 && sn->parent < i) {
             n->reserve = output->nodes[sn->parent].reserve;
         }
 
@@ -2069,6 +2253,11 @@ void scene_instantiate(struct shell *shell, struct output *output) {
         }
     }
 
+    if (saved) {
+        restore_runtime(shell, output, saved, saved_count);
+        free_saved(saved, saved_count);
+    }
+
     scene_layout_base(shell, output);
     scene_setup_anim(output);
     scene_layout_full(shell, output);
@@ -2090,7 +2279,7 @@ void scene_instantiate(struct shell *shell, struct output *output) {
     }
 
     sources_sync_output(shell, output);
-    if (getenv("VULT_DEBUG")) {
+    if (shell->debug) {
         for (int i = 0; i < output->node_count; i++) {
             struct node *n = &output->nodes[i];
             if (strcmp(n->name, "bar") == 0 || strcmp(n->name, "music_popup") == 0) {
@@ -2107,6 +2296,21 @@ void scene_instantiate(struct shell *shell, struct output *output) {
 
 void scene_layout(struct shell *shell, struct output *output) {
     scene_layout_full(shell, output);
+}
+
+void scene_scale_changed(struct shell *shell, struct output *output) {
+    /* Text is measured in physical pixels, so a scale change invalidates every
+       cached measurement. Mark all text nodes dirty before re-laying out. */
+    for (int i = 0; i < output->node_count; i++) {
+        struct node *n = &output->nodes[i];
+        if (n->shape == SHAPE_TEXT) {
+            n->measure_dirty = 1;
+        }
+    }
+
+    scene_layout_full(shell, output);
+    output->dirty = true;
+    output->region_dirty = true;
 }
 
 struct node *scene_hit(struct output *output, int32_t x, int32_t y, int reserve_only) {
@@ -2160,7 +2364,22 @@ void scene_click(struct shell *shell, struct output *output, struct node *node,
 }
 
 void scene_cleanup(struct shell *shell) {
-    unref_specs(shell->lua, shell->specs, shell->spec_count);
+    spec_set_free(shell->lua, shell->specs, shell->spec_count);
+    shell->specs = NULL;
+    shell->spec_count = 0;
+    shell->spec_capacity = 0;
+
+    for (int i = 0; i < shell->output_count; i++) {
+        struct output *o = &shell->outputs[i];
+        for (int k = 0; k < o->node_count; k++) {
+            free(o->nodes[k].cmd);
+        }
+        free(o->nodes);
+        o->nodes = NULL;
+        o->node_count = 0;
+        o->node_capacity = 0;
+    }
+
     if (shell->lua) {
         lua_close(shell->lua);
         shell->lua = NULL;
@@ -2431,7 +2650,7 @@ void scene_anim_tick(struct shell *shell, int64_t now) {
                 apply_geom_values(n);
                 geom_changed = 1;
 
-                if (getenv("VULT_DEBUG") && n->popup) {
+                if (shell->debug && n->popup) {
                     fprintf(stderr, "live %s open=%d x=%d y=%d w=%d h=%d\n",
                             n->name, n->open, n->rx, n->ry, n->rw, n->rh);
                 }
@@ -2535,56 +2754,23 @@ int scene_next_timeout(struct shell *shell, int64_t now) {
             struct node *n = &shell->outputs[i].nodes[k];
 
             if (n->style_anim.active) {
-                int64_t rem = (int64_t)n->style_anim.duration - (now - n->style_anim.start);
-                if (rem < 0) {
-                    rem = 0;
-                }
-                if (timeout < 0 || rem < timeout) {
-                    timeout = (int)rem;
-                }
+                timeout_min(&timeout, (int64_t)n->style_anim.duration - (now - n->style_anim.start));
             }
-
             if (n->geom_anim.active) {
-                int64_t rem = (int64_t)n->geom_anim.duration - (now - n->geom_anim.start);
-                if (rem < 0) {
-                    rem = 0;
-                }
-                if (timeout < 0 || rem < timeout) {
-                    timeout = (int)rem;
-                }
+                timeout_min(&timeout, (int64_t)n->geom_anim.duration - (now - n->geom_anim.start));
             }
-
             if (n->frac_anim.active) {
-                int64_t rem = (int64_t)n->frac_anim.duration - (now - n->frac_anim.start);
-                if (rem < 0) {
-                    rem = 0;
-                }
-                if (timeout < 0 || rem < timeout) {
-                    timeout = (int)rem;
-                }
+                timeout_min(&timeout, (int64_t)n->frac_anim.duration - (now - n->frac_anim.start));
             }
-
             if (n->fade_anim.active) {
-                int64_t rem = (int64_t)n->fade_anim.duration - (now - n->fade_anim.start);
-                if (rem < 0) {
-                    rem = 0;
-                }
-                if (timeout < 0 || rem < timeout) {
-                    timeout = (int)rem;
-                }
+                timeout_min(&timeout, (int64_t)n->fade_anim.duration - (now - n->fade_anim.start));
             }
         }
     }
 
     struct tooltip *tt = &shell->tooltip;
     if (tt->active && !tt->visible) {
-        int64_t rem = tt->hover_start + shell->tooltip_def.delay - now;
-        if (rem < 0) {
-            rem = 0;
-        }
-        if (timeout < 0 || rem < timeout) {
-            timeout = (int)rem;
-        }
+        timeout_min(&timeout, tt->hover_start + shell->tooltip_def.delay - now);
     }
 
     return timeout;

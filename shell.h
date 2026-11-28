@@ -29,7 +29,6 @@
 #define IMAGE_LEN 512
 #define TEXT_LEN 256
 #define FONT_LEN 64
-#define CMD_LEN 16384
 #define ANIM_FLOATS 17
 
 enum node_shape {
@@ -169,7 +168,7 @@ struct node_spec {
     int32_t font_size;
     int align_h;
     int align_v;
-    char cmd[CMD_LEN];
+    char *cmd;
     int32_t interval;
     int is_stream;
     int32_t anim_ms;
@@ -200,8 +199,9 @@ struct node_spec {
 
 struct scene_spec {
     char key[NAME_LEN];
-    struct node_spec nodes[MAX_NODES];
+    struct node_spec *nodes;
     int count;
+    int capacity;
     int32_t exclusive_zone;
 };
 
@@ -236,7 +236,7 @@ struct node {
     int32_t font_size;
     int align_h;
     int align_v;
-    char cmd[CMD_LEN];
+    char *cmd;
     int32_t interval;
     int is_stream;
     struct anim_channel style_anim;
@@ -314,8 +314,10 @@ struct output {
     int scale;
     double fscale;
     int32_t exclusive_zone;
-    struct node nodes[MAX_NODES];
+    struct node *nodes;
     int node_count;
+    int node_capacity;
+    uint32_t registry_name;
 };
 
 struct texture {
@@ -371,7 +373,7 @@ struct source {
     int is_stream;
     int32_t interval;
     int64_t deadline;
-    char cmd[CMD_LEN];
+    char *cmd;
     char buf[4096];
     int buf_len;
 };
@@ -397,8 +399,9 @@ struct shell {
     struct tooltip tooltip;
     struct tooltip_spec tooltip_def;
 
-    struct output outputs[MAX_OUTPUTS];
+    struct output *outputs;
     int output_count;
+    int output_capacity;
     struct output *pointer_output;
     int32_t pointer_x;
     int32_t pointer_y;
@@ -413,6 +416,8 @@ struct shell {
     EGLContext egl_context;
     EGLConfig egl_config;
     GLuint shader_program;
+    GLint u_resolution_loc;
+    GLint u_tex_loc;
     GLuint quad_vbo;
     GLuint instance_vbo;
     GLuint dummy_tex;
@@ -432,12 +437,15 @@ struct shell {
     struct source sources[MAX_SOURCES];
 
     lua_State *lua;
-    struct scene_spec specs[MAX_SPECS];
+    struct scene_spec *specs;
     int spec_count;
+    int spec_capacity;
     char config_path[PATH_LEN];
     char config_name[NAME_LEN];
     int inotify_fd;
     int inotify_wd;
+    int64_t reload_at;
+    int debug;
 
     int running;
     volatile sig_atomic_t reload;
@@ -465,7 +473,7 @@ void texture_clear(struct shell *shell);
 
 int scene_init(struct shell *shell);
 int scene_load(struct shell *shell);
-void scene_instantiate(struct shell *shell, struct output *output);
+void scene_instantiate(struct shell *shell, struct output *output, int preserve);
 struct node *scene_hit(struct output *output, int32_t x, int32_t y, int reserve_only);
 int scene_node_visible(struct output *output, struct node *node);
 void scene_click(struct shell *shell, struct output *output, struct node *node,
@@ -482,6 +490,7 @@ void scene_set_image(struct shell *shell, struct output *output, struct node *no
 void scene_data(struct shell *shell, struct output *output, struct node *node, const char *line);
 void scene_text_changed(struct shell *shell, struct output *output, struct node *node);
 void scene_layout(struct shell *shell, struct output *output);
+void scene_scale_changed(struct shell *shell, struct output *output);
 void scene_anim_tick(struct shell *shell, int64_t now);
 int scene_anim_active(struct shell *shell);
 int scene_next_timeout(struct shell *shell, int64_t now);
@@ -492,6 +501,7 @@ void sources_sync_output(struct shell *shell, struct output *output);
 void sources_tick(struct shell *shell, int64_t now);
 void sources_event(struct shell *shell, int fd);
 void sources_stop_all(struct shell *shell);
+void sources_output_removed(struct shell *shell, int oidx);
 
 int32_t render_measure_text(struct shell *shell, const char *font, int32_t size_px,
                             const char *text, int32_t *asc, int32_t *desc);

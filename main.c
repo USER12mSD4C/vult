@@ -14,6 +14,27 @@
 
 static struct shell *g_shell;
 
+#define STREAM_RESTART_MS 200
+
+static void source_kill(struct source *s) {
+    if (s->pid > 0) {
+        kill(-s->pid, SIGTERM);
+        kill(s->pid, SIGTERM);
+    }
+}
+
+static void source_stop(struct source *s) {
+    if (s->fd >= 0) {
+        close(s->fd);
+    }
+    source_kill(s);
+    free(s->cmd);
+    s->cmd = NULL;
+    s->used = 0;
+    s->fd = -1;
+    s->pid = -1;
+}
+
 static void signal_handler(int sig) {
     if (sig == SIGUSR1) {
         g_shell->reload = 1;
@@ -36,7 +57,8 @@ static void handle_inotify(struct shell *shell) {
 
             if (ev->wd == shell->inotify_wd && ev->len > 0 &&
                 strcmp(ev->name, shell->config_name) == 0) {
-                scene_load(shell);
+                /* Editors often emit several events for one save. Coalesce them. */
+                shell->reload_at = now_ms() + 80;
             }
 
             ptr += sizeof(struct inotify_event) + ev->len;
@@ -46,6 +68,10 @@ static void handle_inotify(struct shell *shell) {
 
 static void source_spawn(struct shell *shell, struct source *s) {
     int mfd, sfd;
+
+    if (!s->cmd || !s->cmd[0]) {
+        return;
+    }
 
     if (openpty(&mfd, &sfd, NULL, NULL, NULL) != 0) {
         return;
@@ -118,21 +144,26 @@ static void source_spawn(struct shell *shell, struct source *s) {
 void sources_stop_all(struct shell *shell) {
     for (int i = 0; i < MAX_SOURCES; i++) {
         struct source *s = &shell->sources[i];
-        if (!s->used) {
-            continue;
+        if (s->used) {
+            source_stop(s);
         }
-        if (s->fd >= 0) {
-            close(s->fd);
-        }
-        if (s->pid > 0) {
-            kill(s->pid, SIGTERM);
-        }
-        s->used = 0;
-        s->fd = -1;
-        s->pid = -1;
     }
 
     while (waitpid(-1, NULL, WNOHANG) > 0) {
+    }
+}
+
+void sources_output_removed(struct shell *shell, int oidx) {
+    for (int i = 0; i < MAX_SOURCES; i++) {
+        struct source *s = &shell->sources[i];
+        if (!s->used) {
+            continue;
+        }
+        if (s->output_idx == oidx) {
+            source_stop(s);
+        } else if (s->output_idx > oidx) {
+            s->output_idx--;
+        }
     }
 }
 
@@ -148,28 +179,21 @@ void sources_sync_output(struct shell *shell, struct output *output) {
         int keep = 0;
         if (s->node_idx < output->node_count) {
             struct node *n = &output->nodes[s->node_idx];
-            if (n->cmd[0] && strcmp(n->cmd, s->cmd) == 0 &&
+            const char *ncmd = n->cmd ? n->cmd : "";
+            if (ncmd[0] && s->cmd && strcmp(ncmd, s->cmd) == 0 &&
                 n->interval == s->interval && n->is_stream == s->is_stream) {
                 keep = 1;
             }
         }
 
         if (!keep) {
-            if (s->fd >= 0) {
-                close(s->fd);
-            }
-            if (s->pid > 0) {
-                kill(s->pid, SIGTERM);
-            }
-            s->used = 0;
-            s->fd = -1;
-            s->pid = -1;
+            source_stop(s);
         }
     }
 
     for (int k = 0; k < output->node_count; k++) {
         struct node *n = &output->nodes[k];
-        if (!n->cmd[0]) {
+        if (!n->cmd || !n->cmd[0]) {
             continue;
         }
 
@@ -199,8 +223,7 @@ void sources_sync_output(struct shell *shell, struct output *output) {
             s->node_idx = k;
             s->is_stream = n->is_stream;
             s->interval = n->interval;
-            strncpy(s->cmd, n->cmd, CMD_LEN - 1);
-            s->cmd[CMD_LEN - 1] = '\0';
+            s->cmd = strdup(n->cmd);
             s->buf_len = 0;
             source_spawn(shell, s);
             break;
@@ -361,7 +384,8 @@ void sources_event(struct shell *shell, int fd) {
         s->buf_len = 0;
 
         if (s->is_stream) {
-            s->deadline = now_ms();
+            /* A command that exits instantly must not spin the main loop. */
+            s->deadline = now_ms() + STREAM_RESTART_MS;
         }
 
         return;
@@ -370,6 +394,7 @@ void sources_event(struct shell *shell, int fd) {
 
 int shell_init(struct shell *shell) {
     g_shell = shell;
+    shell->debug = getenv("VULT_DEBUG") != NULL;
 
     if (wl_init(shell) < 0) {
         return -1;
@@ -406,8 +431,13 @@ int shell_init(struct shell *shell) {
 void shell_run(struct shell *shell) {
 	int wl_fd = wl_display_get_fd(shell->display);
 	while (shell->running) {
+		int64_t now = now_ms();
 		if (shell->reload) {
 			shell->reload = 0;
+			shell->reload_at = 0;
+			scene_load(shell);
+		} else if (shell->reload_at > 0 && now >= shell->reload_at) {
+			shell->reload_at = 0;
 			scene_load(shell);
 		}
 		while (wl_display_prepare_read(shell->display) != 0) {
@@ -442,8 +472,16 @@ void shell_run(struct shell *shell) {
 				nfd++;
 			}
 		}
-		int64_t now = now_ms();
 		int timeout = scene_next_timeout(shell, now);
+		if (shell->reload_at > 0) {
+			int64_t dt = shell->reload_at - now;
+			if (dt < 0) {
+				dt = 0;
+			}
+			if (timeout < 0 || (int)dt < timeout) {
+				timeout = (int)dt;
+			}
+		}
 		for (int i = 0; i < MAX_SOURCES; i++) {
 			struct source *s = &shell->sources[i];
 			if (!s->used || s->fd >= 0 || s->deadline == 0) {
@@ -516,7 +554,39 @@ void shell_cleanup(struct shell *shell) {
 
 static struct shell shell_storage;
 
-int main(void) {
+static void usage(const char *name) {
+    fprintf(stderr,
+            "Usage: %s [-c PATH] [-d]\n"
+            "  -c, --config PATH   config.lua to load (overrides VULT_OVERLAY_CONFIG)\n"
+            "  -d, --debug         verbose logging (same as VULT_DEBUG=1)\n"
+            "  -h, --help          show this help\n"
+            "  -v, --version       show version\n",
+            name);
+}
+
+int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) {
+            if (++i >= argc) {
+                usage(argv[0]);
+                return 2;
+            }
+            setenv("VULT_OVERLAY_CONFIG", argv[i], 1);
+        } else if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--debug") == 0) {
+            setenv("VULT_DEBUG", "1", 1);
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "-v") == 0 || strcmp(argv[i], "--version") == 0) {
+            puts("vult-overlay 0.2.0");
+            return 0;
+        } else {
+            fprintf(stderr, "vult-overlay: unknown option: %s\n", argv[i]);
+            usage(argv[0]);
+            return 2;
+        }
+    }
+
     struct shell *shell = &shell_storage;
 
     if (shell_init(shell) < 0) {
