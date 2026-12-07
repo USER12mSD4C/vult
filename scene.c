@@ -2117,6 +2117,12 @@ static void layout_base_keep_popups(struct output *o) {
     for (int i = 0; i < o->node_count; i++) {
         struct node *n = &o->nodes[i];
         if (n->popup) {
+            /* The rect just computed from vw/vh is the open geometry.
+               Keep it before restoring the animated rect, otherwise
+               resize requests never reach the animation target. */
+            n->open_w = n->rw;
+            n->open_h = n->rh;
+
             n->rx = sx[i];
             n->ry = sy[i];
             n->rw = sw[i];
@@ -2281,9 +2287,6 @@ static int api_add_node(lua_State *L) {
     layout_base_keep_popups(o);
 
     if (n->popup) {
-        n->open_w = n->rw;
-        n->open_h = n->rh;
-
         float t[ANIM_FLOATS];
         popup_target(o, n, n->open, t);
         set_static_geom_float(n, t);
@@ -2426,9 +2429,6 @@ static int api_set_size(lua_State *L) {
            snap the popup rect to its vx/vy origin (0,0) while its children
            have already been laid out relative to that origin. Update the
            popup target instead, keeping an in-flight animation intact. */
-        n->open_w = n->rw;
-        n->open_h = n->rh;
-
         float t[ANIM_FLOATS];
         popup_target(o, n, n->open, t);
 
@@ -2537,9 +2537,6 @@ static int api_fit_node(lua_State *L) {
     n->measure_dirty = 1;
 
     layout_base_keep_popups(o);
-
-    n->open_w = n->rw;
-    n->open_h = n->rh;
 
     float t[ANIM_FLOATS];
     popup_target(o, n, n->open, t);
