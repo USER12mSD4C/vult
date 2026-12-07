@@ -2435,6 +2435,87 @@ static int api_set_size(lua_State *L) {
     return 1;
 }
 
+static void val_set_int(struct val *v, int32_t i) {
+    v->is_auto = false;
+    v->pct = false;
+    v->f = 0.0;
+    v->off = 0;
+    v->i = i;
+}
+
+/* Size a popup to the measured text of its children plus padding. */
+static int api_fit_node(lua_State *L) {
+    const char *out_name = lua_tostring(L, 1);
+    const char *nn = lua_tostring(L, 2);
+    int32_t pad_x = (int32_t)luaL_optinteger(L, 3, 24);
+    int32_t pad_y = (int32_t)luaL_optinteger(L, 4, 12);
+    struct output *o = NULL;
+    struct node *n = out_name && nn ? api_find_node(out_name, nn, &o) : NULL;
+
+    if (!n || !o || !n->popup) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    int idx = (int)(n - o->nodes);
+    int32_t max_x = 0;
+    int32_t max_y = 0;
+
+    for (int i = 0; i < o->node_count; i++) {
+        struct node *c = &o->nodes[i];
+
+        if (c->parent != idx || c->shape != SHAPE_TEXT || c->popup) {
+            continue;
+        }
+
+        /* Measure final positions, not in-flight animation values. */
+        int32_t cx = c->geom_anim.active ? roundf_i32(c->geom_anim.to[ANIM_X]) : c->rx;
+        int32_t cy = c->geom_anim.active ? roundf_i32(c->geom_anim.to[ANIM_Y]) : c->ry;
+        int32_t nx = n->geom_anim.active ? roundf_i32(n->geom_anim.to[ANIM_X]) : n->rx;
+        int32_t ny = n->geom_anim.active ? roundf_i32(n->geom_anim.to[ANIM_Y]) : n->ry;
+
+        int32_t x2 = (cx - nx) + (c->w_auto ? c->tw : c->rw);
+        int32_t y2 = (cy - ny) + (c->h_auto ? c->th : c->rh);
+
+        if (x2 > max_x) {
+            max_x = x2;
+        }
+        if (y2 > max_y) {
+            max_y = y2;
+        }
+    }
+
+    if (max_x <= 0 || max_y <= 0) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    val_set_int(&n->vw, max_x + pad_x);
+    val_set_int(&n->vh, max_y + pad_y);
+    n->measure_dirty = 1;
+
+    layout_base_keep_popups(o);
+
+    n->open_w = n->rw;
+    n->open_h = n->rh;
+
+    float t[ANIM_FLOATS];
+    popup_target(o, n, n->open, t);
+
+    if (n->geom_anim.active) {
+        memcpy(n->geom_anim.to, t, sizeof(t));
+    } else {
+        set_static_geom_float(n, t);
+        apply_geom_values(n);
+    }
+
+    layout_base_keep_popups(o);
+    node_mutation_finish(g_api_shell, o);
+
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 int scene_load(struct shell *shell) {
     lua_State *L = luaL_newstate();
     if (!L) {
@@ -2467,6 +2548,8 @@ int scene_load(struct shell *shell) {
     lua_setfield(L, -2, "clear_nodes");
     lua_pushcfunction(L, api_set_size);
     lua_setfield(L, -2, "set_size");
+    lua_pushcfunction(L, api_fit_node);
+    lua_setfield(L, -2, "fit_node");
     lua_setglobal(L, "vult");
 
     if (luaL_loadfile(L, shell->config_path) != LUA_OK || lua_pcall(L, 0, 1, 0) != LUA_OK) {
