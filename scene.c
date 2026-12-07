@@ -805,20 +805,34 @@ static void popup_target(struct output *output, struct node *n, int open, float 
         h = sh;
     }
 
+    int32_t mx = n->margin;
+    int32_t my = n->margin;
+
+    if (mx * 2 > sw - w) {
+        mx = 0;
+    }
+    if (my * 2 > sh - h) {
+        my = 0;
+    }
+
+    if (x < mx) {
+        x = mx;
+    }
+
+    if (x + w > sw - mx) {
+        x = sw - mx - w;
+    }
+
     if (x < 0) {
         x = 0;
     }
 
-    if (x + w > sw) {
-        x = sw - w;
+    if (y + h > sh - my) {
+        y = sh - my - h;
     }
 
-    if (x < 0) {
-        x = 0;
-    }
-
-    if (y + h > sh) {
-        y = sh - h;
+    if (y < 0) {
+        y = 0;
     }
 
     t[ANIM_X] = (float)x;
@@ -1321,6 +1335,7 @@ static int parse_node(lua_State *L, int idx, struct scene_spec *spec, struct nod
     n->side = POPUP_BOTTOM;
     n->offset = 8;
     n->closed_offset = 12;
+    n->margin = 0;
     n->closed_w = 0;
     n->closed_h = 0;
     n->style_easing = EASE_SMOOTH;
@@ -1624,6 +1639,12 @@ static int parse_node(lua_State *L, int idx, struct scene_spec *spec, struct nod
     lua_getfield(L, idx, "closed_offset");
     if (lua_isnumber(L, -1)) {
         n->closed_offset = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 4096);
+    }
+    lua_pop(L, 1);
+
+    lua_getfield(L, idx, "margin");
+    if (lua_isnumber(L, -1)) {
+        n->margin = clamp_i32_range((int32_t)lua_tointeger(L, -1), 0, 4096);
     }
     lua_pop(L, 1);
 
@@ -2254,6 +2275,7 @@ static int api_add_node(lua_State *L) {
     n->side = sn.side;
     n->offset = sn.offset;
     n->closed_offset = sn.closed_offset;
+    n->margin = sn.margin;
     n->closed_w = sn.closed_w;
     n->closed_h = sn.closed_h;
     n->style_duration = sn.anim_ms;
@@ -2848,6 +2870,7 @@ void scene_instantiate(struct shell *shell, struct output *output, int preserve)
         n->side = sn->side;
         n->offset = sn->offset;
         n->closed_offset = sn->closed_offset;
+        n->margin = sn->margin;
         n->closed_w = sn->closed_w;
         n->closed_h = sn->closed_h;
         n->style_duration = sn->anim_ms;

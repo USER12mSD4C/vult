@@ -189,6 +189,7 @@ struct node_spec {
     int side;
     int32_t offset;
     int32_t closed_offset;
+    int32_t margin;
     int32_t closed_w;
     int32_t closed_h;
     int style_easing;
@@ -277,6 +278,7 @@ struct node {
     int closing;
     int32_t offset;
     int32_t closed_offset;
+    int32_t margin;
     int32_t open_w;
     int32_t open_h;
     int32_t closed_w;
