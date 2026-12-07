@@ -2078,6 +2078,38 @@ static void node_update_exclusive_zone(struct shell *shell, struct output *o) {
     wl_update_exclusive_zone(o);
 }
 
+/* scene_layout_base positions popups at their vx/vy origin; keep the rects
+   (including in-flight popup animations) so children never lay out against
+   a popup that is momentarily at (0,0). */
+static void layout_base_keep_popups(struct output *o) {
+    int32_t sx[MAX_NODES];
+    int32_t sy[MAX_NODES];
+    int32_t sw[MAX_NODES];
+    int32_t sh[MAX_NODES];
+
+    for (int i = 0; i < o->node_count; i++) {
+        struct node *n = &o->nodes[i];
+        if (n->popup) {
+            sx[i] = n->rx;
+            sy[i] = n->ry;
+            sw[i] = n->rw;
+            sh[i] = n->rh;
+        }
+    }
+
+    scene_layout_base(g_api_shell, o);
+
+    for (int i = 0; i < o->node_count; i++) {
+        struct node *n = &o->nodes[i];
+        if (n->popup) {
+            n->rx = sx[i];
+            n->ry = sy[i];
+            n->rw = sw[i];
+            n->rh = sh[i];
+        }
+    }
+}
+
 static void node_mutation_finish(struct shell *shell, struct output *o) {
     shell->hover_node = NULL;
     shell->hover_output = NULL;
@@ -2087,6 +2119,11 @@ static void node_mutation_finish(struct shell *shell, struct output *o) {
     shell->tooltip.visible = 0;
     shell->tooltip.output = NULL;
 
+    /* Popups are positioned at the end of a layout pass, so children laid out
+       in that same pass still use the popup's pre-position rect. A second
+       pass settles children onto the final popup geometry (avoids a visible
+       one-frame jump). */
+    scene_layout(shell, o);
     scene_layout(shell, o);
     sources_sync_output(shell, o);
 
@@ -2226,7 +2263,7 @@ static int api_add_node(lua_State *L) {
         n->tex = texture_acquire(g_api_shell, n->image);
     }
 
-    scene_layout_base(g_api_shell, o);
+    layout_base_keep_popups(o);
 
     if (n->popup) {
         n->open_w = n->rw;
@@ -2237,7 +2274,7 @@ static int api_add_node(lua_State *L) {
         set_static_geom_float(n, t);
         apply_geom_values(n);
 
-        scene_layout_base(g_api_shell, o);
+        layout_base_keep_popups(o);
     } else {
         scene_setup_anim_node(o, n);
 
@@ -2367,7 +2404,7 @@ static int api_set_size(lua_State *L) {
     }
 
     n->measure_dirty = 1;
-    scene_layout_base(g_api_shell, o);
+    layout_base_keep_popups(o);
 
     if (n->popup) {
         /* Never re-init a popup's animation from the base layout: that would
@@ -2387,7 +2424,7 @@ static int api_set_size(lua_State *L) {
             apply_geom_values(n);
         }
 
-        scene_layout_base(g_api_shell, o);
+        layout_base_keep_popups(o);
     } else {
         scene_setup_anim_node(o, n);
     }
