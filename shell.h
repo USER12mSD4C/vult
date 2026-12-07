@@ -269,6 +269,11 @@ struct node {
     int side;
     int anchor;
     char anchor_name[NAME_LEN];
+    int anchor_locked;
+    int32_t anchor_x;
+    int32_t anchor_y;
+    int32_t anchor_w;
+    int32_t anchor_h;
     int closing;
     int32_t offset;
     int32_t closed_offset;

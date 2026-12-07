@@ -720,22 +720,37 @@ static void popup_target(struct output *output, struct node *n, int open, float 
     }
 
     if (a) {
+        int32_t ax = a->rx;
+        int32_t ay = a->ry;
+        int32_t aw = a->rw;
+        int32_t ah = a->rh;
+
+        /* Bar text updates constantly shift packed siblings, so an anchor's
+           position changes while the popup is open. Freeze it at the spot it
+           had when the popup opened. */
+        if (n->anchor_locked) {
+            ax = n->anchor_x;
+            ay = n->anchor_y;
+            aw = n->anchor_w;
+            ah = n->anchor_h;
+        }
+
         switch (n->side) {
         case POPUP_TOP:
-            x = a->rx + (a->rw - w) / 2;
-            y = a->ry - h - n->offset;
+            x = ax + (aw - w) / 2;
+            y = ay - h - n->offset;
             break;
         case POPUP_LEFT:
-            x = a->rx - w - n->offset;
-            y = a->ry + (a->rh - h) / 2;
+            x = ax - w - n->offset;
+            y = ay + (ah - h) / 2;
             break;
         case POPUP_RIGHT:
-            x = a->rx + a->rw + n->offset;
-            y = a->ry + (a->rh - h) / 2;
+            x = ax + aw + n->offset;
+            y = ay + (ah - h) / 2;
             break;
         default:
-            x = a->rx + (a->rw - w) / 2;
-            y = a->ry + a->rh + n->offset;
+            x = ax + (aw - w) / 2;
+            y = ay + ah + n->offset;
             break;
         }
     } else {
@@ -2449,6 +2464,8 @@ static int api_fit_node(lua_State *L) {
     const char *nn = lua_tostring(L, 2);
     int32_t pad_x = (int32_t)luaL_optinteger(L, 3, 24);
     int32_t pad_y = (int32_t)luaL_optinteger(L, 4, 12);
+    int32_t min_w = (int32_t)luaL_optinteger(L, 5, 0);
+    int32_t min_h = (int32_t)luaL_optinteger(L, 6, 0);
     struct output *o = NULL;
     struct node *n = out_name && nn ? api_find_node(out_name, nn, &o) : NULL;
 
@@ -2468,14 +2485,28 @@ static int api_fit_node(lua_State *L) {
             continue;
         }
 
-        /* Measure final positions, not in-flight animation values. */
-        int32_t cx = c->geom_anim.active ? roundf_i32(c->geom_anim.to[ANIM_X]) : c->rx;
-        int32_t cy = c->geom_anim.active ? roundf_i32(c->geom_anim.to[ANIM_Y]) : c->ry;
-        int32_t nx = n->geom_anim.active ? roundf_i32(n->geom_anim.to[ANIM_X]) : n->rx;
-        int32_t ny = n->geom_anim.active ? roundf_i32(n->geom_anim.to[ANIM_Y]) : n->ry;
+        /* Children are laid out against the popup's pre-position origin and
+           the popup itself gets moved at the end of the pass, so their
+           absolute rects are not comparable. Use the configured offset for
+           absolutely positioned children; packed ones need the rect delta. */
+        int32_t off_x;
+        int32_t off_y;
 
-        int32_t x2 = (cx - nx) + (c->w_auto ? c->tw : c->rw);
-        int32_t y2 = (cy - ny) + (c->h_auto ? c->th : c->rh);
+        if (c->pack != PACK_NONE) {
+            off_x = c->rx - n->rx;
+            off_y = c->ry - n->ry;
+        } else {
+            off_x = eval_val(&c->vx, n->rw);
+            off_y = eval_val(&c->vy, n->rh);
+        }
+
+        /* Text extent, not node rect: rows usually stretch to the popup
+           width ("100%-28"), so their rect says nothing about the text. */
+        int32_t cw = c->shape == SHAPE_TEXT ? (c->tw > c->min_w ? c->tw : c->min_w) : c->rw;
+        int32_t ch = c->h_auto ? c->th : c->rh;
+
+        int32_t x2 = off_x + cw;
+        int32_t y2 = off_y + ch;
 
         if (x2 > max_x) {
             max_x = x2;
@@ -2490,8 +2521,19 @@ static int api_fit_node(lua_State *L) {
         return 1;
     }
 
-    val_set_int(&n->vw, max_x + pad_x);
-    val_set_int(&n->vh, max_y + pad_y);
+    int32_t fw = max_x + pad_x;
+    int32_t fh = max_y + pad_y;
+
+    if (fw < min_w) {
+        fw = min_w;
+    }
+    if (fh < min_h) {
+        fh = min_h;
+    }
+
+    val_set_int(&n->vw, fw);
+    val_set_int(&n->vh, fh);
+
     n->measure_dirty = 1;
 
     layout_base_keep_popups(o);
@@ -3169,6 +3211,16 @@ void scene_set_open(struct shell *shell, struct output *output, struct node *nod
 
     if (open) {
         node->visible = 1;
+
+        /* Freeze the anchor position for this open session. */
+        if (node->popup && node->anchor >= 0 && node->anchor < output->node_count) {
+            struct node *a = &output->nodes[node->anchor];
+            node->anchor_x = a->rx;
+            node->anchor_y = a->ry;
+            node->anchor_w = a->rw;
+            node->anchor_h = a->rh;
+            node->anchor_locked = 1;
+        }
     }
 
     float t[ANIM_FLOATS];
